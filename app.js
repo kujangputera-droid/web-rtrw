@@ -208,8 +208,9 @@
 
   /* ========== 4. Router & kerangka ========== */
   /* Peran yang boleh buka tiap menu (Pekerja 3, PRD-v4 UI 4-7, 11).
-     admin_rw HANYA halaman RW + Akun saya; pengurus 8 menu dasar + Akun
-     saya; admin_rt + Kelola Pengurus + Log; superadmin semua. */
+     admin_rw halaman RW + Kelola Pengurus wilayah RW-nya (v6 T6.4) + Akun
+     saya; pengurus 8 menu dasar + Akun saya; admin_rt + Kelola Pengurus +
+     Log; superadmin semua. */
   var MENU = [
     { id: 'ringkas', label: 'Ringkas', ikon: 'ringkas', peran: ['superadmin', 'admin_rt', 'pengurus'] },
     { id: 'warga', label: 'Warga', ikon: 'warga', peran: ['superadmin', 'admin_rt', 'pengurus'] },
@@ -220,8 +221,9 @@
     { id: 'surat', label: 'Surat', ikon: 'surat', peran: ['superadmin', 'admin_rt', 'pengurus'] },
     { id: 'pengaturan', label: 'Pengaturan', ikon: 'atur', peran: ['superadmin', 'admin_rt', 'pengurus'] },
     { id: 'rw', label: 'Halaman RW', labelPendek: 'RW', ikon: 'rumah', peran: ['superadmin', 'admin_rw'] },
-    { id: 'kelola-pengurus', label: 'Kelola Pengurus', labelPendek: 'Pengurus', ikon: 'warga', peran: ['superadmin', 'admin_rt'] },
+    { id: 'kelola-pengurus', label: 'Kelola Pengurus', labelPendek: 'Pengurus', ikon: 'warga', peran: ['superadmin', 'admin_rw', 'admin_rt'] },
     { id: 'kelola-wilayah', label: 'Kelola Wilayah', labelPendek: 'Wilayah', ikon: 'rumah', peran: ['superadmin'] },
+    { id: 'daftar-periksa', label: 'Daftar Periksa', labelPendek: 'Periksa', ikon: 'cari', peran: ['superadmin'] },
     { id: 'log', label: 'Log Histori', labelPendek: 'Log', ikon: 'jam', peran: ['superadmin', 'admin_rt'] },
     { id: 'akun', label: 'Akun saya', ikon: 'jiwa', peran: ['superadmin', 'admin_rw', 'admin_rt', 'pengurus'] }
   ];
@@ -337,17 +339,36 @@
     if (daftarWilayah) return Promise.resolve(daftarWilayah);
     var c = sb();
     if (!c) return Promise.reject(new Error('offline'));
-    return c.from('wilayah').select('id,jenis,nomor,kelurahan,kecamatan,kota,provinsi,ketua_nama,ketua_wa,ketua_email,rw_induk_id')
-      .eq('status', 'aktif').order('kelurahan').order('nomor')
-      .then(function (r) {
-        if (r.error) throw new Error(r.error.message);
-        daftarWilayah = r.data || [];
-        return daftarWilayah;
+    var kolom = 'id,jenis,nomor,kelurahan,kecamatan,kota,provinsi,ketua_nama,ketua_wa,ketua_email,rw_induk_id';
+    var ambil = function (kol) {
+      return c.from('wilayah').select(kol).eq('status', 'aktif').order('kelurahan').order('nomor');
+    };
+    var simpan = function (rows) {
+      /* Baris lama (grandfather) slug-nya = id; bila kolom slug belum
+         ada di server live, slug diisi dari id supaya label dan
+         pencocokan slug tetap jalan. */
+      daftarWilayah = (rows || []).map(function (w) { if (!w.slug) w.slug = w.id; return w; });
+      return daftarWilayah;
+    };
+    /* Kolom slug (v6) diminta lebih dulu; bila migrasi v6 belum
+       diterapkan ke server live, permintaan itu gagal — ulangi tanpa
+       kolom slug supaya halaman masuk tidak ikut rusak. */
+    return ambil(kolom + ',slug').then(function (r) {
+      if (!r.error) return simpan(r.data);
+      return ambil(kolom).then(function (r2) {
+        if (r2.error) throw new Error(r2.error.message);
+        return simpan(r2.data);
       });
+    });
   }
   function labelWilayah(w) {
     if (!w) return '-';
-    return (w.jenis === 'rw' ? 'RW ' : 'RT ') + w.nomor + (w.kelurahan ? ' — Kel. ' + w.kelurahan : '');
+    /* Kecamatan + slug ikut tampil supaya RW/RT bernomor sama di
+       kecamatan berbeda tidak tertukar (PRD UI 1, T6.3). */
+    var t = (w.jenis === 'rw' ? 'RW ' : 'RT ') + w.nomor + (w.kelurahan ? ' — Kel. ' + w.kelurahan : '') + (w.kecamatan ? ', Kec. ' + w.kecamatan : '');
+    var slug = w.slug || w.id;
+    if (slug) t += ' · ' + slug;
+    return t;
   }
   function cariWilayah(id) { return (daftarWilayah || []).filter(function (w) { return w.id === id; })[0]; }
   function opsiWilayah(pilih) {
@@ -384,6 +405,20 @@
         return '<option value="' + e(o.v) + '"' + (o.sel ? ' selected' : '') + (o.dis ? ' disabled' : '') + '>' + e(o.t) + '</option>';
       }).join('');
       if (nilai && cocok.some(function (o) { return o.v === nilai; })) sel.value = nilai;
+      /* Auto-pilih (batch butir 2, PRD UI 1 langkah 3): saringan tinggal
+         1 wilayah nyata → langsung terpilih dan 'change' dipicu supaya
+         daftar nama wilayah itu langsung dimuat. Hanya saat mengetik
+         (q terisi). Pembandingnya nilai SEBELUM saringan (nilai): sesudah
+         innerHTML diganti, browser sendiri memilih satu-satunya opsi
+         yang tersisa, jadi sel.value sudah sama walau 'change' belum
+         pernah dipicu. */
+      if (q) {
+        var nyata = cocok.filter(function (o) { return o.v; });
+        if (nyata.length === 1 && nilai !== nyata[0].v) {
+          sel.value = nyata[0].v;
+          sel.dispatchEvent(new Event('change'));
+        }
+      }
     });
   }
   /* Format pesan Lupa PIN (disetujui Masdan 24 Nov 2026): buka wa.me gratis
@@ -406,9 +441,17 @@
 
   function rute() {
     var h = location.hash.replace(/^#\/?/, '');
+    /* Query di hash (mis. #/masuk?rw=<slug>, link kesatuan PRD UI 1)
+       dibuang sebelum dipecah supaya halamannya tetap dikenali;
+       slug-nya dibaca sendiri oleh halaman yang membutuhkannya. */
+    var posQ = h.indexOf('?');
+    if (posQ >= 0) h = h.slice(0, posQ);
     var bag = h.split('/');
     if (bag[0] === 'usaha') return { hal: 'usaha' };
-    if (bag[0] === 'rw') return { hal: 'rw-publik', arg: bag[1] };
+    /* Route publik kesatuan (PRD 5A/7A): #/rw/<slug>. Arg adalah slug
+       publik (bukan id internal); diterjemahkan ke id di halaman RW
+       lewat RPC wilayah_dari_slug dengan fallback id lama. */
+    if (bag[0] === 'rw') { var slugRw = bag[1] || ''; try { slugRw = decodeURIComponent(slugRw); } catch (x) {} return { hal: 'rw-publik', arg: slugRw }; }
     if (bag[0] === 'masuk' || bag[0] === 'daftar-wilayah' || bag[0] === 'disclaimer' || bag[0] === 'lupa-pin') return { hal: bag[0] };
     if (bag[0] !== 'panel') return { hal: 'publik' };
     var id = bag[1] || 'ringkas';
@@ -1208,10 +1251,42 @@
     };
     tabPengurus.addEventListener('click', function () { pilihTab(false); });
     tabSuper.addEventListener('click', function () { pilihTab(true); });
+    /* Link kesatuan (PRD UI 1 langkah 3): slug di URL memilih wilayah
+       lebih dulu. Pola yang didukung: #/masuk?rw=<slug> (contoh PRD),
+       #/masuk?slug=<slug>, dan #/masuk/<slug> (pola segmen yang sama
+       dengan #/rw/<id>). Slug diterjemahkan lewat RPC wilayah_dari_slug;
+       bila RPC itu belum ada di server live (migrasi v6 belum
+       diterapkan), dipakai daftar wilayah aktif yang sudah dimuat —
+       halaman masuk tidak crash dan wilayah tetap terpilih. */
+    var slugAwal = (function () {
+      var h = location.hash || '';
+      var m = h.match(/[?&](?:rw|slug)=([^&]+)/);
+      if (m) { try { return decodeURIComponent(m[1]); } catch (x) { return m[1]; } }
+      var seg = h.replace(/^#\/?/, '').split('?')[0].split('/');
+      if (seg[0] === 'masuk' && seg[1]) { try { return decodeURIComponent(seg[1]); } catch (x) { return seg[1]; } }
+      return '';
+    })();
     muatWilayah().then(function () {
-      aturHtml('mWilayah', opsiWilayah(''));
-      pasangPencarianSelect($('#mWilayah'));
-      catatOpsiPenuh($('#mWilayah'));
+      var idDariDaftar = function () {
+        if (!slugAwal) return '';
+        var w = (daftarWilayah || []).filter(function (x) { return x.slug === slugAwal || x.id === slugAwal; })[0];
+        return w ? w.id : '';
+      };
+      var terapkanWilayah = function (id) {
+        aturHtml('mWilayah', opsiWilayah(id || ''));
+        pasangPencarianSelect($('#mWilayah'));
+        catatOpsiPenuh($('#mWilayah'));
+        if (!id) return;
+        var sel = $('#mWilayah');
+        sel.value = id;
+        if (sel.value !== id) { var cad = idDariDaftar(); if (cad) sel.value = cad; }
+        /* Picu 'change' supaya daftar nama wilayah itu langsung dimuat. */
+        if (sel.value) sel.dispatchEvent(new Event('change'));
+      };
+      if (!slugAwal) { terapkanWilayah(''); return; }
+      sbRpc('wilayah_dari_slug', { p_slug: slugAwal }).then(function (rows) {
+        terapkanWilayah((rows && rows[0] && rows[0].id) || idDariDaftar());
+      }).catch(function () { terapkanWilayah(idDariDaftar()); });
     })
       .catch(function () {
         aturHtml('mWilayah', '<option value="">Tidak bisa memuat wilayah</option>');
@@ -1273,23 +1348,32 @@
     });
   };
 
-  /* --- Pendaftaran wilayah + Ketua GABUNG (v5): satu RPC
-     daftar_wilayah_pengurus, TANPA PIN dan TANPA kode verifikasi. Ketua
-     tidak bisa masuk sebelum wilayah disetujui; PIN sementara + kode
-     pemulihan dibuat server saat penyetuju klik Setujui. --- */
+  /* --- Pendaftaran wilayah + Ketua GABUNG (v5, diperluas v6 Fase 1 T6.2):
+     satu RPC daftar_wilayah_pengurus, TANPA PIN dan TANPA kode verifikasi.
+     Ketua tidak bisa masuk sebelum wilayah disetujui; PIN sementara + kode
+     pemulihan dibuat server saat penyetuju klik Setujui. Tambahan v6:
+     RT boleh ketik nomor RW induk bila RW belum terdaftar
+     (p_rw_nomor_diminta), pratinjau slug langsung (formula sama dengan
+     server PRD 7A), RT calon saat RW mendaftar (cari_rt_calon, hanya
+     pemberitahuan), saran ejaan kelurahan/kecamatan dari wilayah aktif,
+     dan pesan klaim bila wilayah sudah ada tetapi belum punya Ketua. --- */
   HALPUB['daftar-wilayah'] = function () {
     return kartuAuth('Daftarkan wilayah', 'RT atau RW baru. Pendaftaran menunggu persetujuan \u2014 RW memverifikasi RT di bawahnya, atau Superadmin bila RW belum ada.',
       '<form id="fWilayah">' +
       '<h2 style="font-size:16px;margin:0 0 12px">Data wilayah</h2><div class="form-grid">' +
       bid('wJenis', 'Jenis wilayah', '<select id="wJenis" name="jenis"><option value="rt">RT</option><option value="rw">RW</option></select>') +
       bid('wNomor', 'Nomor (contoh: 07)', '<input id="wNomor" name="nomor" maxlength="3" inputmode="numeric">') +
-      bid('wKel', 'Kelurahan / desa', '<input id="wKel" name="kelurahan">') +
-      bid('wKec', 'Kecamatan', '<input id="wKec" name="kecamatan">') +
+      bid('wKel', 'Kelurahan / desa', '<input id="wKel" name="kelurahan" list="saranKel" autocomplete="off">') +
+      bid('wKec', 'Kecamatan', '<input id="wKec" name="kecamatan" list="saranKec" autocomplete="off">') +
       bid('wKota', 'Kota / kabupaten', '<input id="wKota" name="kota">') +
       bid('wProv', 'Provinsi', '<input id="wProv" name="provinsi">') + '</div>' +
+      '<datalist id="saranKel"></datalist><datalist id="saranKec"></datalist>' +
       '<div id="wadahRwInduk"><div class="form-grid">' +
-      bid('wRw', 'RW induk', '<select id="wRw" name="rw"><option value="">Memuat RW\u2026</option></select>') + '</div>' +
+      bid('wRw', 'RW induk (pilih bila sudah terdaftar)', '<select id="wRw" name="rw"><option value="">Memuat RW\u2026</option></select>') +
+      bid('wRwKetik', 'Nomor RW induk (ketik bila RW belum terdaftar)', '<input id="wRwKetik" name="rwKetik" maxlength="3" inputmode="numeric" placeholder="Contoh: 13">', 'Isi salah satu saja. Bila RW dipilih dari daftar, ketikan nomor diabaikan.') + '</div>' +
       '<p id="catatanRw" style="color:var(--redup);font-size:13px;margin:0 0 14px"></p></div>' +
+      '<div id="pratinjauSlug" aria-live="polite"></div>' +
+      '<div id="rtCalon"></div>' +
       '<h2 style="font-size:16px;margin:0 0 12px">Data Ketua (yang mengajukan)</h2><div class="form-grid">' +
       bid('wKetua', 'Nama Ketua', '<input id="wKetua" name="ketua" autocomplete="off">') +
       bid('wWa', 'WA Ketua', '<input id="wWa" name="wa" inputmode="tel" placeholder="0812\u2026">') +
@@ -1301,6 +1385,66 @@
   };
   HALPUB['daftar-wilayahPasca'] = function () {
     var f = $('#fWilayah'), galat = $('#galatWilayah');
+    /* Normalisasi sama persis dengan server (PRD 7A, helper _kunci_teks dan
+       _nomor_norm di migrasi-v6-fase1.sql) supaya pratinjau slug di layar
+       sama dengan slug yang dibuat server. Web tidak mengirim slug. */
+    function kunciTeks(s) { return String(s == null ? '' : s).toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, ''); }
+    function nomorNorm(s) { var d = String(s == null ? '' : s).replace(/\D/g, ''); if (!d) return ''; var n = d.replace(/^0+/, '') || '0'; return n.length < 2 ? '0' + n : n; }
+    function slugDariIsian() {
+      var nomor = f.nomor.value.trim();
+      if (!/^\d{1,3}$/.test(nomor)) return '';
+      var kelK = kunciTeks(f.kelurahan.value);
+      if (!kelK) return '';
+      var kecK = kunciTeks(f.kecamatan.value), nomorN = nomorNorm(nomor);
+      if (f.jenis.value === 'rw') return 'rw' + nomorN + '-' + kelK + (kecK ? '-' + kecK : '');
+      var rwN = '';
+      if (f.rw.value) { var w = cariWilayah(f.rw.value); if (w) rwN = nomorNorm(w.nomor); }
+      else if (f.rwKetik && /^\d{1,3}$/.test(f.rwKetik.value.trim())) rwN = nomorNorm(f.rwKetik.value.trim());
+      return 'rt' + nomorN + (rwN ? '-rw' + rwN : '') + '-' + kelK + (kecK ? '-' + kecK : '');
+    }
+    function segarkanSlug() {
+      var el = $('#pratinjauSlug'); if (!el) return;
+      var s = slugDariIsian();
+      el.innerHTML = s
+        ? '<p style="background:var(--permukaan-2);border:1px solid var(--garis);border-radius:12px;padding:12px;margin:0 0 14px">Alamat web (slug): <b>' + e(s) + '</b><br><span style="color:var(--redup);font-size:13px">Periksa ejaan kelurahan dan kecamatan \u2014 slug terkunci sesudah wilayah aktif.</span></p>'
+        : '<p style="color:var(--redup);font-size:13px;margin:0 0 14px">Isi nomor dan kelurahan untuk melihat alamat web (slug).</p>';
+    }
+    /* RT calon (PRD UI 3 langkah 4): hanya pemberitahuan untuk pendaftar RW.
+       RPC cari_rt_calon belum ada di server live sebelum migrasi v6
+       diterapkan \u2014 gagalnya disembunyikan diam-diam, formulir tetap jalan. */
+    var urutCalon = 0, tundaCalon = null;
+    function segarkanRtCalon() {
+      var wadah = $('#rtCalon'); if (!wadah) return;
+      if (f.jenis.value !== 'rw') { wadah.innerHTML = ''; return; }
+      var nomor = f.nomor.value.trim(), kel = f.kelurahan.value.trim(), kec = f.kecamatan.value.trim();
+      if (!/^\d{1,3}$/.test(nomor) || !kel || !kec) { wadah.innerHTML = ''; return; }
+      var urut = ++urutCalon;
+      clearTimeout(tundaCalon);
+      tundaCalon = setTimeout(function () {
+        sbRpc('cari_rt_calon', { p_rw_nomor: nomor, p_kelurahan: kel, p_kecamatan: kec }).then(function (rows) {
+          if (urut !== urutCalon) return;
+          var w2 = $('#rtCalon'); if (!w2) return;
+          rows = rows || [];
+          if (!rows.length) { w2.innerHTML = ''; return; }
+          w2.innerHTML = '<div style="background:var(--permukaan-2);border:1px solid var(--garis);border-radius:12px;padding:12px;margin:0 0 14px">' +
+            '<p style="margin:0 0 8px"><b>RT yang sudah mendaftar di wilayah ini</b></p>' +
+            '<ul style="margin:0 0 8px;padding-left:20px">' + rows.map(function (r) {
+              return '<li>RT ' + e(r.nomor) + ' \u2014 Ketua ' + e(r.ketua_nama || '-') + (r.kelurahan ? ' (Kel. ' + e(r.kelurahan) + ')' : '') + '</li>';
+            }).join('') + '</ul>' +
+            '<p style="color:var(--redup);font-size:13px;margin:0">Daftar ini hanya pemberitahuan. RT dihubungkan ke RW ini sesudah RW aktif dan Ketua RW memverifikasi di Halaman RW.</p></div>';
+        }).catch(function () { if (urut === urutCalon) { var w3 = $('#rtCalon'); if (w3) w3.innerHTML = ''; } });
+      }, 400);
+    }
+    function segarkanSemua() { segarkanSlug(); segarkanRtCalon(); }
+    /* Pesan galat jujur: RPC v6 belum ada di live (migrasi belum diterapkan)
+       tidak boleh tampil sebagai pesan mentah server dan tidak boleh crash. */
+    function pesanGalat(x) {
+      var m = (x && x.message) || '';
+      if (/could not find the function|function .* does not exist|pgrst202|schema cache/i.test(m)) return 'Server belum diperbarui untuk pendaftaran ini. Pengajuan belum tersimpan \u2014 coba lagi nanti atau hubungi pengelola web.';
+      if (/wilayah sudah terdaftar/i.test(m)) return 'Wilayah sudah terdaftar. Bila wilayah ini milik Anda, hubungi Superadmin.';
+      if (/offline|failed to fetch|network/i.test(m)) return 'Tidak bisa terhubung ke server. Periksa internet lalu coba lagi.';
+      return m || 'Pendaftaran gagal. Coba lagi.';
+    }
     muatWilayah().then(function (semua) {
       var rw = semua.filter(function (w) { return w.jenis === 'rw'; });
       aturHtml('wRw', rw.length ? '<option value="">\u2014 Pilih RW induk \u2014</option>' + rw.map(function (w) {
@@ -1308,7 +1452,14 @@
       }).join('') : '<option value="">Belum ada RW</option>');
       pasangPencarianSelect($('#wRw'));
       catatOpsiPenuh($('#wRw'));
-      var ct = $('#catatanRw'); if (ct) ct.textContent = rw.length ? '' : 'RW belum ada \u2014 persetujuan oleh Superadmin.';
+      var ct = $('#catatanRw'); if (ct) ct.textContent = rw.length ? '' : 'Belum ada RW terdaftar \u2014 ketik nomor RW induk di atas, persetujuan oleh Superadmin.';
+      /* Saran ejaan dari wilayah aktif yang sudah dimuat (PRD 7A). */
+      var kelSet = {}, kecSet = {};
+      semua.forEach(function (w) { if (w.kelurahan) kelSet[w.kelurahan] = 1; if (w.kecamatan) kecSet[w.kecamatan] = 1; });
+      var opsiSaran = function (o) { return Object.keys(o).sort().map(function (v) { return '<option value="' + e(v) + '">'; }).join(''); };
+      aturHtml('saranKel', opsiSaran(kelSet));
+      aturHtml('saranKec', opsiSaran(kecSet));
+      segarkanSemua();
     }).catch(function () {
       aturHtml('wRw', '<option value="">Tidak bisa memuat RW</option>');
       pasangPencarianSelect($('#wRw'));
@@ -1316,29 +1467,61 @@
     });
     $('#wJenis').addEventListener('change', function () {
       $('#wadahRwInduk').style.display = this.value === 'rt' ? '' : 'none';
+      segarkanSemua();
     });
+    /* RW dipilih dari daftar mengalahkan ketikan nomor (sama seperti server):
+       ketikan dikosongkan dan dikunci supaya tidak membingungkan. */
+    $('#wRw').addEventListener('change', function () {
+      var ketik = $('#wRwKetik');
+      if (ketik) { if (this.value) ketik.value = ''; ketik.disabled = !!this.value; }
+      segarkanSemua();
+    });
+    ['wNomor', 'wKel', 'wKec', 'wRwKetik'].forEach(function (id) {
+      var el = document.getElementById(id);
+      if (el) el.addEventListener('input', segarkanSemua);
+    });
+    segarkanSlug();
     f.addEventListener('submit', function (ev) {
       ev.preventDefault();
       galat.textContent = '';
       var jenis = f.jenis.value, nomor = f.nomor.value.trim(), kel = f.kelurahan.value.trim(),
         kec = f.kecamatan.value.trim(), kota = f.kota.value.trim(), prov = f.provinsi.value.trim(),
         ketua = f.ketua.value.trim(), wa = f.wa.value.trim(), email = f.email.value.trim(),
-        rwId = f.jenis.value === 'rt' ? f.rw.value : '';
+        rwId = f.jenis.value === 'rt' ? f.rw.value : '',
+        rwKetik = jenis === 'rt' && f.rwKetik ? f.rwKetik.value.trim() : '';
       if (!/^\d{1,3}$/.test(nomor)) { galat.textContent = 'Nomor wilayah wajib diisi (angka).'; $('#wNomor').focus(); return; }
       if (!kel) { galat.textContent = 'Kelurahan wajib diisi.'; $('#wKel').focus(); return; }
+      if (rwKetik && !/^\d{1,3}$/.test(rwKetik)) { galat.textContent = 'Nomor RW induk harus 1\u20133 angka.'; $('#wRwKetik').focus(); return; }
       if (!ketua) { galat.textContent = 'Nama Ketua wajib diisi.'; $('#wKetua').focus(); return; }
       if (!wa) { galat.textContent = 'WA Ketua wajib diisi.'; $('#wWa').focus(); return; }
       if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { galat.textContent = 'Format email Ketua tidak benar.'; $('#wEmail').focus(); return; }
       if (!$('#wSetuju').checked) { galat.textContent = 'Centang persetujuan disclaimer dulu.'; return; }
       var rwDipilih = rwId ? cariWilayah(rwId) : null;
-      sbRpc('daftar_wilayah_pengurus', {
+      var slugPratinjau = slugDariIsian();
+      var idsSebelum = (daftarWilayah || []).map(function (w) { return w.id; });
+      var param = {
         p_jenis: jenis, p_nomor: nomor, p_kelurahan: kel, p_kecamatan: kec, p_kota: kota, p_provinsi: prov,
         p_ketua_nama: ketua, p_ketua_wa: waNomor(wa), p_ketua_email: email, p_rw_induk_id: rwId || null
-      }).then(function () {
+      };
+      /* p_rw_nomor_diminta (tanda tangan baru 11 param) hanya dikirim bila RT
+         mengetik nomor RW induk: server lama 10 param tetap menerima
+         pendaftaran biasa, dan server baru memakai nilai bawaan NULL bila
+         param ini tidak dikirim. Bila RW dipilih dari daftar, server
+         mengambil nomornya dari RW itu sendiri. */
+      if (!rwId && rwKetik) param.p_rw_nomor_diminta = rwKetik;
+      sbRpc('daftar_wilayah_pengurus', param).then(function (hasilId) {
+        /* Klaim (PRD UI 3 langkah 9): server mengembalikan id wilayah yang
+           SUDAH ada bila wilayah itu aktif tetapi belum punya Ketua. */
+        var klaim = !!hasilId && idsSebelum.indexOf(hasilId) >= 0;
+        var labelWil = jenis === 'rt' ? 'RT ' + nomor : 'RW ' + nomor;
         f.style.display = 'none';
-        aturHtml('hasilWilayah', '<div style="text-align:center;padding:8px 0"><span class="lencana">Menunggu persetujuan</span>' +
-          '<p style="margin:14px 0 6px">Pendaftaran <b>' + e(jenis === 'rt' ? 'RT ' + nomor : 'RW ' + nomor) + ' Kel. ' + e(kel) + '</b> sudah dikirim.</p>' +
-          '<p style="color:var(--redup)">Sesudah disetujui, PIN sementara + kode pemulihan Ketua dikirim penyetuju lewat WhatsApp.</p>' +
+        aturHtml('hasilWilayah', '<div style="text-align:center;padding:8px 0"><span class="lencana">' + (klaim ? 'Menunggu persetujuan Superadmin' : 'Menunggu persetujuan') + '</span>' +
+          (klaim
+            ? '<p style="margin:14px 0 6px">Wilayah <b>' + e(labelWil) + ' Kel. ' + e(kel) + '</b> sudah terdaftar tetapi belum punya Ketua. Pengajuan Anda sebagai Ketua sudah dicatat dan menunggu persetujuan Superadmin.</p>' +
+              '<p style="color:var(--redup)">Sesudah disetujui Superadmin, PIN sementara + kode pemulihan Ketua dikirim lewat WhatsApp.</p>'
+            : '<p style="margin:14px 0 6px">Pendaftaran <b>' + e(labelWil) + ' Kel. ' + e(kel) + '</b> sudah dikirim.</p>' +
+              '<p style="color:var(--redup)">Sesudah disetujui, PIN sementara + kode pemulihan Ketua dikirim penyetuju lewat WhatsApp.</p>') +
+          (slugPratinjau ? '<p style="margin:0 0 6px">Alamat web (slug): <b>' + e(slugPratinjau) + '</b></p>' : '') +
           '<div id="waPengajuan"></div>' +
           '<div class="baris-aksi" style="justify-content:center;margin-top:14px"><a class="btn" href="#/">Kembali ke beranda</a></div></div>');
         var tampilWa = function (waPenyetuju, teks, namaPenyetuju) {
@@ -1351,7 +1534,7 @@
             '<p style="background:var(--permukaan-2);border:1px solid var(--garis);border-radius:12px;padding:12px;margin:0 0 12px;text-align:left">\u201c' + e(teks) + '\u201d</p>' +
             '<a class="btn btn-wa" target="_blank" rel="noopener" href="' + waLink(waPenyetuju, teks) + '">' + ik('wa') + 'Buka WhatsApp ke penyetuju</a>';
         };
-        if (jenis === 'rt' && rwDipilih) {
+        if (!klaim && jenis === 'rt' && rwDipilih) {
           var namaRw = rwDipilih.ketua_nama || ('RW ' + rwDipilih.nomor);
           tampilWa(rwDipilih.ketua_wa, pesanPengajuanWilayah('rt', ketua, nomor, kel, namaRw), namaRw);
         } else {
@@ -1359,7 +1542,7 @@
             tampilWa(waSuper || '', pesanPengajuanWilayah(jenis, ketua, nomor, kel, 'Masdan'), 'Superadmin (Masdan)');
           }).catch(function () { tampilWa('', '', 'Superadmin (Masdan)'); });
         }
-      }).catch(function (x) { galat.textContent = (x && x.message) || 'Pendaftaran gagal. Coba lagi.'; });
+      }).catch(function (x) { galat.textContent = pesanGalat(x); });
     });
   };
 
@@ -1485,10 +1668,17 @@
     });
   };
 
-  /* --- Akun saya (menu panel baru): profil, ganti PIN, kode pemulihan, keluar.
+  /* --- Akun saya (menu panel baru): profil, kontak sendiri, ganti PIN,
+     kode pemulihan, keluar.
      KOREKSI koordinator (PRD-v4): kode pemulihan lama TIDAK BISA ditampilkan
      (hanya hash di server) — tampilkan hanya STATUS kode + tombol buat kode
-     baru. Ganti PIN pindah ke sini dari Pengaturan. --- */
+     baru. Ganti PIN pindah ke sini dari Pengaturan.
+     v6 (PRD UI 8 langkah 2, batch butir 4): WA + email bisa diubah SENDIRI
+     lewat RPC ubah_kontak_saya — hanya akun pemilik token, tanpa parameter
+     pengurus lain, jadi halaman ini tidak bisa mengubah kontak orang lain.
+     Bila RPC itu belum ada di server live, simpan GAGAL dengan pesan jujur
+     dan WA/email lama tetap berlaku (pola yang sama seperti
+     ubah_kontak_pengurus di Kelola Pengurus). --- */
   HAL.akun = function () {
     var s = sesi() || {};
     return kepalaHal('Akun saya', e(s.nama || '') + (s.jabatan ? ' · ' + e(s.jabatan) : '') + (s.peran ? ' · ' + e(s.peran) : '')) +
@@ -1513,9 +1703,36 @@
         var p = (rows || [])[0], w = cariWilayah(s.wilayah_id);
         if (!p) { aturHtml('profilAkun', '<p>Profil tidak ditemukan.</p>'); return; }
         aturHtml('profilAkun', '<dl style="margin:0;display:grid;gap:8px">' +
-          [['Nama', p.nama], ['Jabatan', p.jabatan], ['Peran', p.peran], ['Wilayah', w ? labelWilayah(w) : p.wilayah_id], ['WhatsApp', p.wa || '-'], ['Email', p.email || '-']].map(function (r) {
+          [['Nama', p.nama], ['Jabatan', p.jabatan], ['Peran', p.peran], ['Wilayah', w ? labelWilayah(w) : p.wilayah_id]].map(function (r) {
             return '<div style="display:flex;gap:10px"><dt style="width:90px;color:var(--redup);flex:none">' + r[0] + '</dt><dd style="margin:0;font-weight:700">' + e(r[1]) + '</dd></div>';
-          }).join('') + '</dl>');
+          }).join('') + '</dl>' +
+          '<form id="fKontakSaya" style="margin-top:16px"><div class="form-grid">' +
+          bid('aWa', 'No. WhatsApp saya', '<input id="aWa" name="wa" inputmode="tel" autocomplete="tel" placeholder="0812…" value="' + e(p.wa || '') + '">') +
+          bid('aEmail', 'Email saya', '<input id="aEmail" name="email" type="email" autocomplete="email" placeholder="nama@email.com" value="' + e(p.email || '') + '">') + '</div>' +
+          '<p style="color:var(--redup);font-size:13px;margin:0 0 12px">Hanya kontak Anda sendiri. WA dipakai untuk pemberitahuan reset PIN dan persetujuan; email hanya disimpan, tidak dipakai mengirim apa pun.</p>' +
+          '<p id="galatKontak" role="alert" style="color:var(--bahaya);font-weight:700;margin:0 0 12px"></p>' +
+          '<button class="btn btn-garis" type="submit" id="btnKontakSaya">Simpan kontak</button></form>');
+        var fks = $('#fKontakSaya');
+        if (fks) fks.addEventListener('submit', function (ev) {
+          ev.preventDefault();
+          var wa = $('#aWa').value.trim(), email = $('#aEmail').value.trim(), galat = $('#galatKontak'), btn = $('#btnKontakSaya');
+          galat.textContent = '';
+          if (!wa) { galat.textContent = 'No. WhatsApp wajib diisi.'; $('#aWa').focus(); return; }
+          if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { galat.textContent = 'Format email tidak benar.'; $('#aEmail').focus(); return; }
+          btn.disabled = true;
+          sbRpc('ubah_kontak_saya', { p_token: tokenSesi(), p_wa: waNomor(wa), p_email: email }).then(function (ok) {
+            btn.disabled = false;
+            if (!ok) { galat.textContent = 'WA/email belum tersimpan — server menolak perubahan kontak. WA/email lama masih berlaku.'; return; }
+            catatLog('ubah_kontak_saya', 'WA/email diubah sendiri');
+            toast('Kontak disimpan');
+          }).catch(function (x) {
+            btn.disabled = false;
+            var msg = (x && x.message) || '';
+            galat.textContent = /could not find|does not exist|PGRST|ubah_kontak_saya/i.test(msg)
+              ? 'WA/email belum bisa disimpan — server belum diperbarui (fungsi ubah kontak belum ada di server). WA/email lama masih berlaku.'
+              : 'WA/email belum tersimpan — tidak bisa terhubung ke server. Coba lagi.';
+          });
+        });
         if (p.ada_kode) {
           aturHtml('kodeAkun', '<p><span class="lencana">Kode masih berlaku</span></p>' +
             '<form id="fKodeBaru"><div class="form-grid">' + bid('kPin', 'Ketik PIN Anda', '<input id="kPin" type="password" inputmode="numeric" maxlength="6" autocomplete="current-password">') + '</div>' +
@@ -1584,25 +1801,25 @@
      mengubah status/data wilayah — panggil ini sesudah tiap aksi di sana. */
   function segarkanWilayah() { daftarWilayah = null; }
 
-  /* --- Pilih wilayah (UI 7): hanya superadmin + admin_rw. Pengurus biasa
-     dan admin_rt satu wilayah TIDAK melihat pemilih ini. --- */
+  /* --- Pilih wilayah (UI 7): KHUSUS Superadmin di v6 (batas kesatuan
+     PRD 5A). Admin RW tidak melihat pemilih ini dan tidak bisa pindah
+     sesi ke RT; pengurus biasa dan admin_rt juga tidak melihatnya. --- */
   function opsiPilihWilayah() {
     var s = sesi(); if (!s) return [];
     var semua = daftarWilayah || [];
     if (s.peran === 'superadmin') return semua;
-    if (s.peran === 'admin_rw') return semua.filter(function (w) { return w.id === s.wilayah_id || w.rw_induk_id === s.wilayah_id; });
     return [];
   }
   function barPilihWilayah() {
     var s = sesi();
-    if (!s || (s.peran !== 'superadmin' && s.peran !== 'admin_rw')) return '';
+    if (!s || s.peran !== 'superadmin') return '';
     var daftar = opsiPilihWilayah();
     var opsi = daftar.length
       ? daftar.map(function (w) { return '<option value="' + e(w.id) + '"' + (w.id === s.wilayah_id ? ' selected' : '') + '>' + e(labelWilayah(w)) + '</option>'; }).join('')
       : '<option value="' + e(s.wilayah_id) + '">' + e(labelWilayahSesi()) + '</option>';
     return '<div class="kartu pilih-wilayah"><label for="pilihWilayah" style="margin:0"><b>Wilayah yang dikelola</b></label>' +
       '<select id="pilihWilayah">' + opsi + '</select>' +
-      '<small style="color:var(--redup);flex-basis:100%">Pindah wilayah tanpa keluar masuk. Data warga, iuran, dan kas di panel ini masih tersimpan per perangkat, bukan per wilayah — yang ikut pindah wilayah adalah data admin (pengurus, wilayah, log).</small></div>';
+      '<small style="color:var(--redup);flex-basis:100%">Pindah wilayah tanpa keluar masuk (khusus Superadmin). Data warga, iuran, dan kas di panel ini masih tersimpan per perangkat sampai Fase 2, bukan per wilayah — yang ikut pindah wilayah adalah data admin (pengurus, wilayah, log).</small></div>';
   }
   function pasangPilihWilayah() {
     var sel = $('#pilihWilayah'); if (!sel) return;
@@ -1617,7 +1834,7 @@
     if (!daftarWilayah) muatWilayah().then(isiOpsi).catch(function () {});
     else isiOpsi();
     sel.addEventListener('change', function () {
-      var s = sesi(); if (!s || !this.value || this.value === s.wilayah_id) return;
+      var s = sesi(); if (!s || s.peran !== 'superadmin' || !this.value || this.value === s.wilayah_id) return;
       var idBaru = this.value;
       s.wilayah_id = idBaru; simpanSesi(s);
       catatLog('pindah_wilayah', 'Pindah kelola ke wilayah ' + idBaru);
@@ -1626,11 +1843,12 @@
     });
   }
 
-  /* --- Kelola Pengurus (UI 4): Admin RT + Superadmin. --- */
+  /* --- Kelola Pengurus (UI 4): Admin RT + Admin RW (hanya wilayah RW
+     sesi, v6 T6.4) + Superadmin. --- */
   var JABATAN_TAMBAH = ['Sekretaris', 'Bendahara', 'Sie Keamanan', 'Lainnya'];
   HAL['kelola-pengurus'] = function () {
     var s = sesi() || {};
-    return kepalaHal('Kelola Pengurus', 'Wilayah: ' + e(labelWilayahSesi()) + (s.peran === 'superadmin' ? ' · Superadmin mengelola wilayah yang dipilih di pemilih di atas' : '')) +
+    return kepalaHal('Kelola Pengurus', 'Wilayah: ' + e(labelWilayahSesi()) + (s.peran === 'superadmin' ? ' · Superadmin mengelola wilayah yang dipilih di pemilih di atas' : s.peran === 'admin_rw' ? ' · Terkunci ke wilayah RW Anda — tidak bisa pindah wilayah' : '')) +
       '<div class="baris-aksi" style="margin-bottom:16px"><button class="btn" id="btnTambahPengurus">' + ik('tambah') + 'Tambah pengurus</button></div>' +
       '<div id="daftarKelolaPengurus"><p style="color:var(--redup)">Memuat daftar pengurus…</p></div>';
   };
@@ -1671,6 +1889,11 @@
     var muat = function () {
       sbRpc('daftar_semua_pengurus', { p_token: tokenSesi(), p_wilayah_id: s.wilayah_id }).then(function (rows) {
         daftarKelola = rows || [];
+        /* Lapis kedua admin_rw (amendemen reviewer R5): server sudah
+           hanya mengembalikan pengurus wilayah RW sesi, tapi saring
+           lagi di sini supaya baris RT anak dari server lama tidak
+           pernah tampil (dan tombolnya tidak bisa diklik) di UI ini. */
+        if (s.peran === 'admin_rw') daftarKelola = daftarKelola.filter(function (p) { return p.wilayah_id === s.wilayah_id; });
         gambarKelolaPengurus();
       }).catch(function () { aturHtml('daftarKelolaPengurus', '<p>Tidak bisa memuat daftar — periksa internet.</p>'); });
     };
@@ -1681,7 +1904,7 @@
        (labelWilayahSesi jatuh ke ID mentah) — perbarui sesudah muat. */
     muatWilayah().catch(function () {}).then(function () {
       var sub = document.querySelector('#isi .kepala-hal p');
-      if (sub) sub.textContent = 'Wilayah: ' + labelWilayahSesi() + (s.peran === 'superadmin' ? ' · Superadmin mengelola wilayah yang dipilih di pemilih di atas' : '');
+      if (sub) sub.textContent = 'Wilayah: ' + labelWilayahSesi() + (s.peran === 'superadmin' ? ' · Superadmin mengelola wilayah yang dipilih di pemilih di atas' : s.peran === 'admin_rw' ? ' · Terkunci ke wilayah RW Anda — tidak bisa pindah wilayah' : '');
     });
     $('#daftarKelolaPengurus').addEventListener('click', function (ev) {
       var b = ev.target.closest('[data-aksi]'); if (!b) return;
@@ -1727,9 +1950,16 @@
   };
   /* Tambah pengurus dari panel (v5, ganti pendaftaran publik): langsung
      aktif, PIN sementara + kode pemulihan dibuat server (RPC
-     tambah_pengurus) dan tampil sekali lewat tampilHasilReset. */
+     tambah_pengurus) dan tampil sekali lewat tampilHasilReset.
+     v6 (batch butir 1): Admin RW hanya untuk wilayah RW sesi —
+     p_wilayah_id dipaksa = wilayah sesi dan UI tidak menawarkan
+     wilayah lain (server ikut menolak p_wilayah_id di luar itu). */
   function formTambahPengurus(wilayahId, lalu) {
+    var s = sesi() || {};
+    if (s.peran === 'admin_rw') wilayahId = s.wilayah_id;
+    var kunciRw = s.peran === 'admin_rw' ? '<p style="color:var(--redup);font-size:13px">Wilayah: ' + e(labelWilayahSesi()) + ' — Ketua RW hanya bisa menambah pengurus untuk wilayah RW sendiri.</p>' : '';
     modal('<form id="fTambahPengurus"><div class="modal-kepala"><div><h2 id="modalJudul">Tambah pengurus</h2><p style="margin:4px 0 0;color:var(--redup)">Pengurus baru langsung aktif — PIN sementara + kode pemulihan dibuat server.</p></div><button type="button" class="ikon-btn" data-tutup aria-label="Tutup">' + ik('tutup') + '</button></div>' +
+      kunciRw +
       '<div class="form-grid">' +
       bid('tpNama', 'Nama lengkap', '<input id="tpNama" name="nama" autocomplete="off">') +
       bid('tpJabatan', 'Jabatan', '<select id="tpJabatan" name="jabatan">' + opsi(JABATAN_TAMBAH, 'Sekretaris') + '</select>') +
@@ -1745,41 +1975,78 @@
         if (!nama) { galat.textContent = 'Nama wajib diisi.'; $('#tpNama', m).focus(); return; }
         if (!wa) { galat.textContent = 'No. WhatsApp wajib diisi.'; $('#tpWa', m).focus(); return; }
         if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { galat.textContent = 'Format email tidak benar.'; $('#tpEmail', m).focus(); return; }
-        sbRpc('tambah_pengurus', { p_token: tokenSesi(), p_nama: nama, p_jabatan: jab, p_wa: waNomor(wa), p_email: email, p_wilayah_id: wilayahId }).then(function (rows) {
+        /* Guard UI admin_rw: wilayah tujuan tidak boleh selain wilayah
+           RW sesi — dicegah di sini sebelum RPC, server tetap penentu. */
+        var target = s.peran === 'admin_rw' ? s.wilayah_id : wilayahId;
+        sbRpc('tambah_pengurus', { p_token: tokenSesi(), p_nama: nama, p_jabatan: jab, p_wa: waNomor(wa), p_email: email, p_wilayah_id: target }).then(function (rows) {
           var r = (rows || [])[0];
-          if (!r) { galat.textContent = 'Gagal menambah pengurus.'; return; }
-          catatLog('tambah_pengurus', 'Tambah pengurus: ' + nama + ' (' + jab + ')', wilayahId);
+          if (!r) { galat.textContent = s.peran === 'admin_rw' ? 'Server menolak — Ketua RW hanya bisa menambah pengurus untuk wilayah RW sendiri. Periksa nama/WA lalu coba lagi.' : 'Gagal menambah pengurus — server menolak. Periksa nama/WA lalu coba lagi.'; return; }
+          catatLog('tambah_pengurus', 'Tambah pengurus: ' + nama + ' (' + jab + ')', target);
           tampilHasilReset({ nama: nama, wa: waNomor(wa) }, r.pin, r.kode);
           if (lalu) lalu();
         }).catch(function (x) { galat.textContent = (x && x.message) || 'Tidak bisa terhubung ke server. Coba lagi.'; });
       });
     });
   }
-  /* Ubah jabatan/peran. Admin RT HANYA boleh ubah ke peran 'pengurus'
-     (server ikut menolak pengangkatan admin oleh bukan superadmin);
-     hanya Superadmin boleh angkat admin_rt/admin_rw. */
+  /* Ubah jabatan/peran + kontak (v6 batch butir 4). Pilihan peran SELALU
+     memuat peran target saat ini sebagai nilai terpilih, supaya menyimpan
+     form tanpa menyentuh pilihan peran tidak diam-diam menurunkan Admin
+     menjadi Pengurus. Non-Superadmin hanya melihat peran saat ini +
+     Pengurus (bisa menurunkan, tidak bisa menaikkan); server ikut menolak
+     pengangkatan admin oleh bukan superadmin dan — amendemen R11 —
+     menolak ubah/reset atas target Admin oleh bukan Superadmin. Hanya
+     Superadmin boleh angkat admin_rt/admin_rw.
+     WA/email diubah lewat RPC ubah_kontak_pengurus (baru di migrasi v6
+     Fase 1). Bila RPC itu belum ada di server live, perubahan kontak
+     GAGAL dengan pesan jujur — jabatan/peran yang sudah tersimpan tidak
+     dibatalkan, WA/email lama masih berlaku. */
   function formUbahPengurus(p, lalu) {
     var s = sesi() || {};
-    var opsiPeran = s.peran === 'superadmin'
-      ? [['pengurus', 'Pengurus'], ['admin_rt', 'Admin RT'], ['admin_rw', 'Admin RW']]
-      : [['pengurus', 'Pengurus']];
+    var LABEL_PERAN = { pengurus: 'Pengurus', admin_rt: 'Admin RT', admin_rw: 'Admin RW', superadmin: 'Superadmin' };
+    var opsiPeran;
+    if (s.peran === 'superadmin') {
+      opsiPeran = [['pengurus', 'Pengurus'], ['admin_rt', 'Admin RT'], ['admin_rw', 'Admin RW']];
+      if (p.peran === 'superadmin') opsiPeran.push(['superadmin', 'Superadmin']);
+    } else {
+      opsiPeran = [];
+      if (p.peran && p.peran !== 'pengurus') opsiPeran.push([p.peran, LABEL_PERAN[p.peran] || p.peran]);
+      opsiPeran.push(['pengurus', 'Pengurus']);
+    }
     modal('<form id="fUbahPengurus"><div class="modal-kepala"><div><h2 id="modalJudul">Ubah ' + e(p.nama) + '</h2><p style="margin:4px 0 0;color:var(--redup)">' + e(p.jabatan) + ' · ' + e(p.peran) + ' · ' + lencanaStatus(p.status) + '</p></div><button type="button" class="ikon-btn" data-tutup aria-label="Tutup">' + ik('tutup') + '</button></div>' +
       '<div class="form-grid">' +
       bid('upJabatan', 'Jabatan', '<input id="upJabatan" name="jabatan" value="' + e(p.jabatan) + '">') +
-      bid('upPeran', 'Peran', '<select id="upPeran" name="peran">' + opsiPeran.map(function (o) { return '<option value="' + o[0] + '"' + (p.peran === o[0] ? ' selected' : '') + '>' + o[1] + '</option>'; }).join('') + '</select>') + '</div>' +
-      (s.peran === 'superadmin' ? '' : '<p style="color:var(--redup);font-size:13px">Admin RT hanya boleh mengubah ke peran Pengurus. Pengangkatan Admin RT/RW hanya oleh Superadmin.</p>') +
+      bid('upPeran', 'Peran', '<select id="upPeran" name="peran">' + opsiPeran.map(function (o) { return '<option value="' + o[0] + '"' + (p.peran === o[0] ? ' selected' : '') + '>' + o[1] + '</option>'; }).join('') + '</select>') +
+      bid('upWa', 'No. WhatsApp', '<input id="upWa" name="wa" inputmode="tel" placeholder="0812…" value="' + e(p.wa || '') + '">') +
+      bid('upEmail', 'Email', '<input id="upEmail" name="email" type="email" placeholder="nama@email.com" value="' + e(p.email || '') + '">') + '</div>' +
+      (s.peran === 'superadmin' ? '' : '<p style="color:var(--redup);font-size:13px">Peran saat ini dipertahankan bila tidak diubah. Non-Superadmin hanya bisa menurunkan ke Pengurus; pengangkatan Admin RT/RW hanya oleh Superadmin.</p>') +
       '<p id="galatUbah" role="alert" style="color:var(--bahaya);font-weight:700;margin:0 0 12px"></p>' +
       '<div class="modal-kaki"><button type="button" class="btn btn-garis" data-tutup>Batal</button><button class="btn" type="submit">' + ik('cek') + 'Simpan</button></div></form>', function (m) {
       $('#fUbahPengurus', m).addEventListener('submit', function (ev) {
         ev.preventDefault();
-        var jab = $('#upJabatan', m).value.trim(), peran = $('#upPeran', m).value;
-        if (!jab) { $('#galatUbah', m).textContent = 'Jabatan wajib diisi.'; return; }
+        var jab = $('#upJabatan', m).value.trim(), peran = $('#upPeran', m).value,
+          wa = $('#upWa', m).value.trim(), email = $('#upEmail', m).value.trim(), galat = $('#galatUbah', m);
+        galat.textContent = '';
+        if (!jab) { galat.textContent = 'Jabatan wajib diisi.'; $('#upJabatan', m).focus(); return; }
+        if (!wa) { galat.textContent = 'No. WhatsApp wajib diisi.'; $('#upWa', m).focus(); return; }
+        if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { galat.textContent = 'Format email tidak benar.'; $('#upEmail', m).focus(); return; }
+        var kontakBerubah = waNomor(wa) !== waNomor(p.wa || '') || email !== (p.email || '');
         sbRpc('ubah_pengurus', { p_token: tokenSesi(), p_pengurus_id: p.id, p_jabatan: jab, p_peran: peran, p_status: p.status }).then(function (ok) {
-          if (!ok) { $('#galatUbah', m).textContent = 'Tidak boleh mengangkat admin — hanya Superadmin.'; return; }
+          if (!ok) { galat.textContent = 'Server menolak — mengubah akun Admin atau mengangkat admin hanya oleh Superadmin.'; return; }
           if (jab !== p.jabatan) catatLog('ubah_jabatan', p.nama + ': ' + p.jabatan + ' -> ' + jab, p.wilayah_id);
           if (peran !== p.peran) catatLog('ubah_peran', p.nama + ': ' + p.peran + ' -> ' + peran, p.wilayah_id);
-          tutupModal(); toast('Perubahan ' + p.nama + ' disimpan'); if (lalu) lalu();
-        }).catch(function () { $('#galatUbah', m).textContent = 'Tidak bisa terhubung ke server. Coba lagi.'; });
+          if (!kontakBerubah) { tutupModal(); toast('Perubahan ' + p.nama + ' disimpan'); if (lalu) lalu(); return; }
+          sbRpc('ubah_kontak_pengurus', { p_token: tokenSesi(), p_pengurus_id: p.id, p_wa: waNomor(wa), p_email: email }).then(function (okK) {
+            if (!okK) { galat.textContent = 'Jabatan/peran tersimpan, tapi WA/email belum tersimpan — server menolak perubahan kontak. WA/email lama masih berlaku.'; if (lalu) lalu(); return; }
+            catatLog('ubah_kontak_pengurus', 'WA/email diubah: ' + p.nama, p.wilayah_id);
+            tutupModal(); toast('Perubahan ' + p.nama + ' disimpan'); if (lalu) lalu();
+          }).catch(function (x) {
+            var msg = (x && x.message) || '';
+            galat.textContent = /could not find|does not exist|PGRST|ubah_kontak_pengurus/i.test(msg)
+              ? 'Jabatan/peran tersimpan, tapi WA/email belum bisa disimpan — server belum diperbarui (fungsi ubah kontak belum ada di server). WA/email lama masih berlaku.'
+              : 'Jabatan/peran tersimpan, tapi WA/email belum tersimpan — tidak bisa terhubung ke server. Coba lagi.';
+            if (lalu) lalu();
+          });
+        }).catch(function () { galat.textContent = 'Tidak bisa terhubung ke server. Coba lagi.'; });
       });
     });
   }
@@ -1802,34 +2069,59 @@
     });
   }
 
-  /* --- Kelola Wilayah (UI 5): hanya Superadmin. --- */
+  /* --- Kelola Wilayah (UI 5, v6): panel pusat semua kesatuan, hanya
+     Superadmin. Daftar dikelompokkan per kesatuan RW (RW + RT anaknya),
+     ditambah bagian RT yatim dan tautan ke Daftar Periksa (UI 12). --- */
   HAL['kelola-wilayah'] = function () {
-    return kepalaHal('Kelola Wilayah', 'Semua RW + RT beserta statusnya. Hanya Superadmin.') +
+    return kepalaHal('Kelola Wilayah', 'Semua kesatuan RW + RT beserta statusnya. Hanya Superadmin.', '<a class="btn btn-garis btn-kecil" href="#/panel/daftar-periksa">' + ik('cari') + 'Daftar Periksa</a>') +
       '<div id="daftarKelolaWilayah"><p style="color:var(--redup)">Memuat daftar wilayah…</p></div>';
   };
   var daftarWilayahAdmin = [];
   var rtMenungguRw = [];
   function barisKelolaWilayah(w) {
+    var slug = w.slug || w.id;
     var tombol = '';
     if (w.status === 'menunggu') tombol = '<button class="btn btn-kecil" data-aksi-w="setujui" data-id="' + e(w.id) + '">' + ik('cek') + 'Setujui</button><button class="btn btn-hapus btn-kecil" data-aksi-w="tolak" data-id="' + e(w.id) + '">Tolak</button>';
     else if (w.status === 'aktif') tombol = '<button class="btn btn-hapus btn-kecil" data-aksi-w="nonaktif" data-id="' + e(w.id) + '">Nonaktifkan</button>';
     else tombol = '<button class="btn btn-kecil" data-aksi-w="setujui" data-id="' + e(w.id) + '">' + ik('cek') + 'Aktifkan</button>';
+    /* Klaim (PRD UI 3 langkah 9): wilayah sudah aktif tetapi belum punya
+       Ketua aktif; pengajuan Ketua menunggu menempel di wilayah itu.
+       Disetujui lewat setujui_klaim_wilayah (Superadmin saja). */
+    if (w._klaim) tombol = '<button class="btn btn-kecil" data-aksi-w="klaim" data-id="' + e(w.id) + '">' + ik('cek') + 'Setujui klaim Ketua</button>' + tombol;
     tombol += '<button class="btn btn-garis btn-kecil" data-aksi-w="ubah" data-id="' + e(w.id) + '">' + ik('sunting') + 'Ubah data</button><button class="btn btn-garis btn-kecil" data-aksi-w="angkat" data-id="' + e(w.id) + '">' + ik('jiwa') + 'Angkat Admin</button>';
-    return '<article class="kartu info-kartu"><div style="flex:1;min-width:0"><div class="baris-aksi" style="margin-bottom:4px"><span class="lencana' + (w.jenis === 'rw' ? ' aksen' : '') + '">' + (w.jenis === 'rw' ? 'RW' : 'RT') + '</span>' + lencanaStatus(w.status) + '</div>' +
+    var klaimHtml = w._klaim
+      ? '<p style="color:var(--aksen-teks);font-weight:700">Belum punya Ketua — klaim menunggu: ' + e(w._klaim.nama) + (w._klaim.wa ? ' · WA ' + e(w._klaim.wa) : '') + '. Setujui klaim untuk mengaktifkan Ketua ini.</p>'
+      : '';
+    return '<article class="kartu info-kartu"><div style="flex:1;min-width:0"><div class="baris-aksi" style="margin-bottom:4px"><span class="lencana' + (w.jenis === 'rw' ? ' aksen' : '') + '">' + (w.jenis === 'rw' ? 'RW' : 'RT') + '</span>' + lencanaStatus(w.status) + (w._klaim ? '<span class="lencana aksen">Klaim menunggu</span>' : '') + '</div>' +
       '<h3>' + (w.jenis === 'rw' ? 'RW ' : 'RT ') + e(w.nomor) + ' — Kel. ' + e(w.kelurahan) + '</h3>' +
-      '<p>Ketua: ' + e(w.ketua_nama || 'Belum diisi') + (w.ketua_wa ? ' · WA ' + e(w.ketua_wa) : ' · WA Belum diisi') + (w.ketua_email ? ' · ' + e(w.ketua_email) : '') + '</p>' +
+      '<p>Ketua: ' + e(w.ketua_nama || 'Belum diisi') + (w.ketua_wa ? ' · WA ' + e(w.ketua_wa) : ' · WA Belum diisi') + (w.ketua_email ? ' · ' + e(w.ketua_email) : '') + '</p>' + klaimHtml +
       '<p style="color:var(--redup);font-size:13px">' + e([w.kecamatan, w.kota, w.provinsi].filter(Boolean).join(', ')) + (w.rw_induk_id ? ' · RW induk: ' + e(w.rw_induk_id) : '') + '</p>' +
+      '<p style="color:var(--redup);font-size:13px">Slug: <span class="mono">' + e(slug) + '</span>' + (w.jenis === 'rw' ? ' · <a href="#/rw/' + e(encodeURIComponent(slug)) + '">Buka halaman RW</a>' : '') + '</p>' +
       '<div class="baris-aksi" style="margin-top:12px">' + tombol + '</div></div></article>';
   }
   function gambarKelolaWilayah() {
     var wadah = $('#daftarKelolaWilayah'); if (!wadah) return;
     if (!daftarWilayahAdmin.length) { wadah.innerHTML = kosong('Belum ada wilayah terdaftar.', 'rumah'); return; }
-    var grup = function (jenis, judul) {
-      var rows = daftarWilayahAdmin.filter(function (w) { return w.jenis === jenis; });
-      if (!rows.length) return '';
-      return '<section style="margin-bottom:16px"><h2 style="font-size:18px;margin-bottom:12px">' + judul + ' <span class="lencana netral">' + rows.length + '</span></h2><div class="tumpuk stagger">' + rows.map(barisKelolaWilayah).join('') + '</div></section>';
-    };
-    wadah.innerHTML = grup('rw', 'RW') + grup('rt', 'RT');
+    /* Kelompok per kesatuan (PRD UI 5): tiap RW + RT anaknya
+       (rw_induk_id = id RW). RT tanpa induk (atau induknya tidak ada di
+       daftar) masuk bagian RT yatim. Slug tiap wilayah tampil di kartunya. */
+    var rwList = daftarWilayahAdmin.filter(function (w) { return w.jenis === 'rw'; });
+    var rtList = daftarWilayahAdmin.filter(function (w) { return w.jenis === 'rt'; });
+    var idRwAda = {};
+    rwList.forEach(function (w) { idRwAda[w.id] = true; });
+    var yatim = rtList.filter(function (w) { return !w.rw_induk_id || !idRwAda[w.rw_induk_id]; });
+    var html = rwList.map(function (rw) {
+      var anak = rtList.filter(function (w) { return w.rw_induk_id === rw.id; });
+      return '<section style="margin-bottom:16px"><h2 style="font-size:18px;margin-bottom:12px">Kesatuan RW ' + e(rw.nomor) + ' — Kel. ' + e(rw.kelurahan) + ' <span class="lencana netral">' + anak.length + ' RT</span></h2>' +
+        '<div class="tumpuk stagger">' + barisKelolaWilayah(rw) +
+        (anak.length ? anak.map(barisKelolaWilayah).join('') : '<p style="color:var(--redup)">Belum ada RT di bawah RW ini.</p>') + '</div></section>';
+    }).join('');
+    if (yatim.length) {
+      html += '<section style="margin-bottom:16px"><h2 style="font-size:18px;margin-bottom:12px">RT yatim (belum terhubung ke RW) <span class="lencana netral">' + yatim.length + '</span></h2>' +
+        '<p style="color:var(--redup)">RT ini sudah terdaftar tetapi RW induknya belum terhubung. RT yang kuncinya persis sama muncul di verifikasi Halaman RW; yang hampir sama diputuskan di <a href="#/panel/daftar-periksa">Daftar Periksa</a>.</p>' +
+        '<div class="tumpuk stagger">' + yatim.map(barisKelolaWilayah).join('') + '</div></section>';
+    }
+    wadah.innerHTML = html;
     stagger(wadah);
   }
   HAL['kelola-wilayahPasca'] = function () {
@@ -1837,6 +2129,18 @@
       sbRpc('daftar_semua_wilayah', { p_token: tokenSesi() }).then(function (rows) {
         daftarWilayahAdmin = rows || [];
         gambarKelolaWilayah();
+        /* Deteksi klaim: wilayah AKTIF yang punya Ketua (admin_rt/
+           admin_rw) berstatus menunggu = pengajuan klaim atas wilayah
+           yang sudah ada tanpa Ketua (PRD UI 3 langkah 9). Dicek lewat
+           daftar_semua_pengurus per wilayah aktif; gagal cek tidak
+           menghalangi daftar tampil (tombol klaim hanya tidak muncul). */
+        var aktif = daftarWilayahAdmin.filter(function (w) { return w.status === 'aktif'; });
+        Promise.all(aktif.map(function (w) {
+          return sbRpc('daftar_semua_pengurus', { p_token: tokenSesi(), p_wilayah_id: w.id }).then(function (ps) {
+            var k = (ps || []).filter(function (p) { return (p.peran === 'admin_rt' || p.peran === 'admin_rw') && p.status === 'menunggu'; })[0];
+            if (k) w._klaim = { nama: k.nama, wa: k.wa || '' };
+          }).catch(function () {});
+        })).then(function () { gambarKelolaWilayah(); });
       }).catch(function () { aturHtml('daftarKelolaWilayah', '<p>Tidak bisa memuat daftar — periksa internet.</p>'); });
     };
     muat();
@@ -1885,8 +2189,98 @@
           ubahStatus('nonaktif', 'nonaktifkan_wilayah', 'Menonaktifkan wilayah: ' + (w.jenis === 'rw' ? 'RW ' : 'RT ') + w.nomor + ' Kel. ' + w.kelurahan, 'Wilayah dinonaktifkan');
         });
       }
+      if (aksi === 'klaim') {
+        /* Setujui klaim (PRD UI 3 langkah 9 + UI 5): wilayah sudah aktif,
+           Ketua menunggu menjadi aktif + PIN sementara + kode pemulihan
+           dibuat server (tampil sekali, sama seperti setujui_wilayah). */
+        sbRpc('setujui_klaim_wilayah', { p_token: tokenSesi(), p_wilayah_id: w.id }).then(function (rows) {
+          var r = (rows || [])[0];
+          if (!r) { toast('Gagal menyetujui klaim — mungkin sudah tidak ada klaim menunggu', 'bahaya'); muat(); return; }
+          segarkanWilayah();
+          catatLog('setujui_klaim_wilayah', 'Menyetujui klaim Ketua: ' + (w.jenis === 'rw' ? 'RW ' : 'RT ') + w.nomor + ' Kel. ' + w.kelurahan + ' — ' + (w._klaim ? w._klaim.nama : ''), w.id);
+          tampilHasilReset({ nama: w._klaim ? w._klaim.nama : w.ketua_nama, wa: w._klaim ? w._klaim.wa : w.ketua_wa }, r.pin, r.kode);
+          muat();
+        }).catch(function () { toast('Tidak bisa terhubung ke server', 'bahaya'); });
+      }
       if (aksi === 'ubah') formUbahWilayah(w, function () { segarkanWilayah(); muat(); });
       if (aksi === 'angkat') formAngkatAdmin(w);
+    });
+  };
+  /* --- Daftar Periksa Pencocokan (UI 12, v6): hanya Superadmin.
+     Pasangan HAMPIR sama (nomor RW sama, satu kunci beda) dari RPC
+     daftar_periksa_cocok. Sistem tidak pernah menghubungkan pasangan
+     ini sendiri — Superadmin yang memutuskan: hubungkan (isi
+     rw_induk_id lewat hubungkan_rt_yatim) atau abaikan (dicatat di log
+     sebagai abaikan_cocok; pasangan yang sudah diabaikan dikecualikan
+     server sesudah amendemen T6.7 diterapkan). --- */
+  var daftarPeriksa = [];
+  var daftarPeriksaAbaikan = {};
+  HAL['daftar-periksa'] = function () {
+    return kepalaHal('Daftar Periksa Pencocokan', 'Pasangan RT–RW yang hampir sama. Hanya Superadmin.', '<a class="btn btn-garis btn-kecil" href="#/panel/kelola-wilayah">' + ik('kiri') + 'Kelola Wilayah</a>') +
+      '<div id="daftarPeriksa"><p style="color:var(--redup)">Memuat daftar periksa…</p></div>';
+  };
+  function kartuPeriksa(p) {
+    var bedaKel = String(p.rt_kelurahan || '').toLowerCase() !== String(p.rw_kelurahan || '').toLowerCase();
+    var bedaKec = String(p.rt_kecamatan || '').toLowerCase() !== String(p.rw_kecamatan || '').toLowerCase();
+    var baris = function (label, nilai, beda) {
+      return '<p style="margin:4px 0">' + e(label) + ': ' + (beda ? '<b>' + e(nilai || '—') + '</b> <span class="lencana aksen">beda</span>' : e(nilai || '—')) + '</p>';
+    };
+    var sisi = function (judul, nomor, kel, kec, kota, prov, status, ketua, bedaKelSisi, bedaKecSisi) {
+      return '<div class="kartu" style="box-shadow:none"><div class="baris-aksi" style="margin-bottom:4px"><span class="lencana">' + e(judul) + '</span>' + lencanaStatus(status) + '</div>' +
+        '<h3 style="margin:4px 0">' + e(judul) + ' ' + e(nomor) + '</h3>' +
+        baris('Kelurahan', kel, bedaKelSisi) + baris('Kecamatan', kec, bedaKecSisi) +
+        '<p style="margin:4px 0;color:var(--redup)">' + e([kota, prov].filter(Boolean).join(', ') || 'Kota/provinsi belum diisi') + '</p>' +
+        '<p style="margin:4px 0">Ketua: ' + e(ketua || 'Belum diisi') + '</p></div>';
+    };
+    return '<article class="kartu"><div class="grid grid-2" style="align-items:start">' +
+      sisi('RT', p.rt_nomor, p.rt_kelurahan, p.rt_kecamatan, p.rt_kota, p.rt_provinsi, p.rt_status, p.rt_ketua_nama, bedaKel, bedaKec) +
+      sisi('RW calon', p.rw_nomor, p.rw_kelurahan, p.rw_kecamatan, p.rw_kota, p.rw_provinsi, p.rw_status, p.rw_ketua_nama, bedaKel, bedaKec) +
+      '</div><p style="color:var(--redup);font-size:13px">Nomor RW yang diklaim RT sama, tetapi ejaan kelurahan/kecamatan beda. Periksa ejaan mana yang benar sebelum menghubungkan — sistem tidak menggabung sendiri.</p>' +
+      (p.rt_status === 'menunggu' ? '<p style="color:var(--redup);font-size:13px">RT ini masih menunggu: menghubungkan hanya mengisi RW induknya. Persetujuan RT + Ketuanya tetap lewat Kelola Wilayah / Halaman RW sesudahnya.</p>' : '') +
+      '<div class="baris-aksi" style="margin-top:12px"><button class="btn btn-kecil" data-periksa="hubungkan" data-rt-id="' + e(p.rt_id) + '" data-rw-id="' + e(p.rw_id) + '">' + ik('cek') + 'Hubungkan RT ke RW ini</button><button class="btn btn-garis btn-kecil" data-periksa="abaikan" data-rt-id="' + e(p.rt_id) + '" data-rw-id="' + e(p.rw_id) + '">Abaikan pasangan ini</button></div></article>';
+  }
+  function gambarDaftarPeriksa() {
+    var wadah = $('#daftarPeriksa'); if (!wadah) return;
+    var rows = daftarPeriksa.filter(function (p) { return !daftarPeriksaAbaikan[p.rt_id + '|' + p.rw_id]; });
+    if (!rows.length) { wadah.innerHTML = kosong('Tidak ada pasangan yang hampir sama. Pasangan yang persis sama muncul di verifikasi Halaman RW, bukan di sini.', 'cek'); return; }
+    wadah.innerHTML = '<p style="color:var(--redup)">' + rows.length + ' pasangan perlu diputuskan. Tiap pasangan menampilkan isian RT dan isian RW calonnya berdampingan.</p><div class="tumpuk stagger">' + rows.map(kartuPeriksa).join('') + '</div>';
+    stagger(wadah);
+  }
+  HAL['daftar-periksaPasca'] = function () {
+    var muat = function () {
+      sbRpc('daftar_periksa_cocok', { p_token: tokenSesi() }).then(function (rows) {
+        daftarPeriksa = rows || [];
+        gambarDaftarPeriksa();
+      }).catch(function () { aturHtml('daftarPeriksa', '<p>Tidak bisa memuat daftar periksa — periksa internet.</p>'); });
+    };
+    muat();
+    $('#daftarPeriksa').addEventListener('click', function (ev) {
+      var b = ev.target.closest('[data-periksa]'); if (!b) return;
+      var rtId = b.dataset.rtId, rwId = b.dataset.rwId;
+      var p = daftarPeriksa.filter(function (x) { return x.rt_id === rtId && x.rw_id === rwId; })[0] || {};
+      var label = 'RT ' + (p.rt_nomor || '') + ' Kel. ' + (p.rt_kelurahan || '') + ' — RW ' + (p.rw_nomor || '') + ' Kel. ' + (p.rw_kelurahan || '');
+      if (b.dataset.periksa === 'hubungkan') {
+        konfirmasi('Hubungkan RT ini ke RW calon?', label + '. RW induk RT akan diisi ke RW ini. Status dan PIN RT tidak berubah.', 'Hubungkan', function () {
+          sbRpc('hubungkan_rt_yatim', { p_token: tokenSesi(), p_rt_id: rtId, p_rw_id: rwId }).then(function (ok) {
+            if (!ok) { toast('Gagal menghubungkan RT', 'bahaya'); return; }
+            segarkanWilayah();
+            catatLog('hubungkan_rt_yatim', 'Menghubungkan RT yatim RT:' + rtId + ' RW:' + rwId + ' — ' + label, rtId);
+            toast('RT dihubungkan ke RW ini');
+            muat();
+          }).catch(function () { toast('Tidak bisa terhubung ke server', 'bahaya'); });
+        });
+      } else {
+        konfirmasi('Abaikan pasangan ini?', label + '. Pasangan ini tidak akan tampil lagi di Daftar Periksa. RT tetap yatim.', 'Abaikan', function () {
+          /* Abaikan permanen lewat log (amendemen T6.7): tulis_log aksi
+             abaikan_cocok, rincian memuat id RT + RW dengan format
+             "RT:<id> RW:<id> — ..." supaya RPC daftar mengecualikan
+             pasangan ini. Kartu disembunyikan sekarang juga. */
+          daftarPeriksaAbaikan[rtId + '|' + rwId] = true;
+          catatLog('abaikan_cocok', 'Abaikan pasangan hampir sama RT:' + rtId + ' RW:' + rwId + ' — ' + label, rtId);
+          toast('Pasangan diabaikan — RT tetap yatim');
+          gambarDaftarPeriksa();
+        });
+      }
     });
   };
   function formUbahWilayah(w, lalu) {
@@ -1949,7 +2343,7 @@
     });
   }
 
-  /* --- Halaman RW (UI 6): route publik #/rw/<id> + menu panel admin_rw. --- */
+  /* --- Halaman RW (UI 6): route publik #/rw/<slug> + menu panel admin_rw. --- */
   function rwIdDariSesi() {
     var s = sesi(); if (!s) return null;
     var w = cariWilayah(s.wilayah_id);
@@ -1958,9 +2352,35 @@
     return null;
   }
   function rtLokal(w) { return w && w.jenis === 'rt' && w.nomor === D.pengaturan.rt && w.kelurahan === D.pengaturan.kelurahan; }
-  function halamanRW(rwId) {
-    var rw = cariWilayah(rwId);
+  /* Slug publik -> baris wilayah (PRD 7A): cocokkan slug ATAU id lama
+     (grandfather rw13-pagelaran: slug = id). Dipakai halamanRW supaya
+     route #/rw/<slug> dan id sesi panel sama-sama jalan. */
+  function cariWilayahDariSlug(slug) {
+    if (!slug) return undefined;
+    return (daftarWilayah || []).filter(function (w) { return w.slug === slug || w.id === slug; })[0];
+  }
+  /* Terjemahkan slug route ke id internal: RPC wilayah_dari_slug lebih
+     dulu (slug -> baris aktif); bila RPC belum live di server (migrasi
+     v6 belum diterapkan) atau kosong, pakai daftar wilayah aktif yang
+     sudah dimuat. Mengembalikan id, atau slug asal bila tidak ketemu
+     (halamanRW yang menampilkan "tidak ditemukan"). */
+  function selesaikanSlugRw(slug) {
+    var dariDaftar = function () { var w = cariWilayahDariSlug(slug); return w ? w.id : slug; };
+    if (!slug) return Promise.resolve(slug);
+    return sbRpc('wilayah_dari_slug', { p_slug: slug }).then(function (rows) {
+      return (rows && rows[0] && rows[0].id) || dariDaftar();
+    }).catch(function () { return dariDaftar(); });
+  }
+  /* RT yatim aktif yang hubungannya ditolak Ketua RW: disembunyikan dari
+     daftar verifikasi sekarang juga. Penolakan permanen lewat log
+     tolak_hubungan (amendemen T6.7) — sesudah amendemen diterapkan ke
+     server, RPC daftar_rt_menunggu_rw mengecualikan pasangan itu walau
+     halaman dimuat ulang. RT tetap yatim di server. */
+  var rtTolakHubungan = {};
+  function halamanRW(rwIdAtauSlug) {
+    var rw = cariWilayahDariSlug(rwIdAtauSlug) || cariWilayah(rwIdAtauSlug);
     if (!rw) return kepalaHal('Halaman RW', 'RW tidak ditemukan atau belum aktif.') + kosong('Periksa kembali tautan halaman RW.', 'cari');
+    var rwId = rw.id;
     var rtList = (daftarWilayah || []).filter(function (w) { return w.jenis === 'rt' && w.rw_induk_id === rwId; });
     var kartu = rtList.length ? rtList.map(function (w) {
       var lokal = rtLokal(w);
@@ -1981,38 +2401,85 @@
         '<h3>RT ' + e(w.nomor) + ' — Kel. ' + e(w.kelurahan) + '</h3><p>Ketua: ' + e(w.ketua_nama || 'Belum diisi') + '</p>' + infoHtml +
         '<div class="baris-aksi" style="margin-top:12px">' + (lokal ? '<a class="btn btn-garis btn-kecil" href="#/">Buka halaman RT</a>' : '') + '</div></div></article>';
     }).join('') : kosong('Belum ada RT aktif di bawah RW ini.', 'rumah');
-    return kepalaHal('RW ' + e(rw.nomor) + ' — Kel. ' + e(rw.kelurahan), 'Ketua RW: ' + e(rw.ketua_nama || 'Belum diisi') + ' · ' + e([rw.kecamatan, rw.kota].filter(Boolean).join(', '))) +
+    return kepalaHal('RW ' + e(rw.nomor) + ' — Kel. ' + e(rw.kelurahan), 'Ketua RW: ' + e(rw.ketua_nama || 'Belum diisi') + ' · ' + e([rw.kecamatan, rw.kota, rw.provinsi].filter(Boolean).join(', ')) + (rw.slug ? ' · #/rw/' + e(rw.slug) : '')) +
       '<section><h2 style="font-size:18px;margin-bottom:12px">RT di bawah RW ini <span class="lencana netral">' + rtList.length + '</span></h2><div class="grid grid-2 stagger" style="align-items:start">' + kartu + '</div></section>' +
       '<div id="verifikasiRw"></div>';
   }
-  function gambarVerifikasiRw(rwId) {
+  function gambarVerifikasiRw(rwIdAtauSlug) {
     var wadah = $('#verifikasiRw'); if (!wadah) return;
     var s = sesi();
     if (!s || (s.peran !== 'admin_rw' && s.peran !== 'superadmin')) { wadah.innerHTML = ''; return; }
+    /* Route publik membawa slug; daftar verifikasi butuh id internal. */
+    var rwBaris = cariWilayahDariSlug(rwIdAtauSlug) || cariWilayah(rwIdAtauSlug);
+    var rwId = rwBaris ? rwBaris.id : rwIdAtauSlug;
     if (s.peran === 'admin_rw' && s.wilayah_id !== rwId) { wadah.innerHTML = ''; return; }
     sbRpc('daftar_rt_menunggu_rw', { p_token: tokenSesi(), p_rw_id: rwId }).then(function (rows) {
       if (!wadah || !document.contains(wadah)) return;
-      rows = rows || [];
+      /* RPC v6 memuat RT menunggu + RT yatim aktif yang kuncinya persis
+         sama (status membedakan jalur tombol). Hubungan yang ditolak di
+         sesi ini disembunyikan (lihat rtTolakHubungan). */
+      rows = (rows || []).filter(function (r) { return !rtTolakHubungan[r.id]; });
       rtMenungguRw = rows;
+      var lokasiRw = rwBaris ? [rwBaris.kecamatan, rwBaris.kota, rwBaris.provinsi].filter(Boolean).join(', ') : '';
       wadah.innerHTML = '<section class="kartu" style="margin-top:16px"><h2>Verifikasi RT <span class="lencana netral">' + rows.length + '</span></h2>' +
-        '<p style="color:var(--redup)">RT yang mengaku di bawah RW ini dan masih menunggu. Verifikasi hanya memastikan Ketua RT-nya memang benar orangnya; isi RT sesudah itu tanggung jawab RT masing-masing.</p>' +
+        '<p style="color:var(--redup)">RT yang mengaku di bawah RW ini: yang masih menunggu persetujuan, dan RT yatim yang sudah aktif tetapi belum terhubung. Verifikasi hanya memastikan Ketua RT-nya memang benar orangnya; isi RT sesudah itu tanggung jawab RT masing-masing.' + (lokasiRw ? ' RW ini: ' + e(lokasiRw) + ' — bandingkan dengan kota/provinsi tiap RT di bawah sebelum mengonfirmasi.' : '') + '</p>' +
         (rows.length ? '<div class="tumpuk">' + rows.map(function (r) {
-          return '<article class="kartu info-kartu"><div style="flex:1;min-width:0"><h3>RT ' + e(r.nomor) + ' — Kel. ' + e(r.kelurahan) + '</h3><p>Ketua: ' + e(r.ketua_nama || 'Belum diisi') + (r.ketua_wa ? ' · WA ' + e(r.ketua_wa) : '') + (r.ketua_email ? ' · ' + e(r.ketua_email) : '') + '</p>' +
-            '<div class="baris-aksi" style="margin-top:12px"><button class="btn btn-kecil" data-verifikasi="ya" data-rt-id="' + e(r.id) + '">' + ik('cek') + 'Konfirmasi</button><button class="btn btn-hapus btn-kecil" data-verifikasi="tidak" data-rt-id="' + e(r.id) + '">Tolak</button></div></div></article>';
-        }).join('') + '</div>' : kosong('Tidak ada RT menunggu verifikasi.', 'cek')) + '</section>';
+          var aktif = r.status === 'aktif';
+          var lokasi = [r.kecamatan ? 'Kec. ' + r.kecamatan : '', r.kota || '', r.provinsi || ''].filter(Boolean).join(', ');
+          var tombol = aktif
+            ? '<button class="btn btn-kecil" data-verifikasi="hubungkan" data-rt-id="' + e(r.id) + '">' + ik('cek') + 'Hubungkan</button><button class="btn btn-hapus btn-kecil" data-verifikasi="tolak-hubungan" data-rt-id="' + e(r.id) + '">Tolak hubungan</button>'
+            : '<button class="btn btn-kecil" data-verifikasi="ya" data-rt-id="' + e(r.id) + '">' + ik('cek') + 'Konfirmasi</button><button class="btn btn-hapus btn-kecil" data-verifikasi="tidak" data-rt-id="' + e(r.id) + '">Tolak</button>';
+          return '<article class="kartu info-kartu"><div style="flex:1;min-width:0"><div class="baris-aksi" style="margin-bottom:4px"><span class="lencana">' + (aktif ? 'Sudah aktif, belum terhubung' : 'Menunggu persetujuan') + '</span></div><h3>RT ' + e(r.nomor) + ' — Kel. ' + e(r.kelurahan) + '</h3>' +
+            (lokasi ? '<p style="color:var(--redup)">' + e(lokasi) + '</p>' : '') +
+            '<p>Ketua: ' + e(r.ketua_nama || 'Belum diisi') + (r.ketua_wa ? ' · WA ' + e(r.ketua_wa) : '') + (r.ketua_email ? ' · ' + e(r.ketua_email) : '') + '</p>' +
+            (aktif ? '<p style="color:var(--redup);font-size:13px">RT ini sudah aktif. Menghubungkan hanya mengisi RW induknya — tanpa PIN baru, status dan data RT tidak berubah.</p>' : '') +
+            '<div class="baris-aksi" style="margin-top:12px">' + tombol + '</div></div></article>';
+        }).join('') + '</div>' : kosong('Tidak ada RT yang menunggu verifikasi atau belum terhubung.', 'cek')) + '</section>';
     }).catch(function () { if (wadah && document.contains(wadah)) wadah.innerHTML = '<p>Tidak bisa memuat daftar verifikasi — periksa internet.</p>'; });
   }
-  function pasangVerifikasiRw(rwId) {
-    gambarVerifikasiRw(rwId);
+  function pasangVerifikasiRw(rwIdAtauSlug) {
+    gambarVerifikasiRw(rwIdAtauSlug);
     var wadah = $('#verifikasiRw'); if (!wadah) return;
+    var rwBaris = cariWilayahDariSlug(rwIdAtauSlug) || cariWilayah(rwIdAtauSlug);
+    var rwId = rwBaris ? rwBaris.id : rwIdAtauSlug;
     wadah.addEventListener('click', function (ev) {
       var b = ev.target.closest('[data-verifikasi]'); if (!b) return;
       var id = b.dataset.rtId;
       var r = rtMenungguRw.filter(function (x) { return x.id === id; })[0] || {};
       var labelRt = 'RT ' + (r.nomor || '') + ' Kel. ' + (r.kelurahan || '');
-      if (b.dataset.verifikasi === 'ya') {
-        /* Konfirmasi (v5): atomik lewat setujui_wilayah — PIN sementara +
-           kode Ketua tampil sekali lewat tampilHasilReset. */
+      var aksi = b.dataset.verifikasi;
+      if (aksi === 'hubungkan') {
+        /* RT yatim yang sudah aktif (PRD UI 6 + Skenario B): hubungkan
+           saja lewat hubungkan_rt_yatim — rw_induk_id diisi, tanpa PIN
+           baru, tanpa mengubah status/PIN RT. */
+        sbRpc('hubungkan_rt_yatim', { p_token: tokenSesi(), p_rt_id: id, p_rw_id: rwId }).then(function (ok) {
+          if (!ok) { toast('Gagal menghubungkan RT', 'bahaya'); return; }
+          segarkanWilayah();
+          catatLog('hubungkan_rt_yatim', 'Menghubungkan RT yatim: ' + labelRt, id);
+          toast('RT dihubungkan ke RW ini');
+          muatUlangHalamanRW(rwId);
+        }).catch(function () { toast('Tidak bisa terhubung ke server', 'bahaya'); });
+      } else if (aksi === 'tolak-hubungan') {
+        /* Tolak RT yatim aktif = hanya menolak hubungan (PRD UI 6):
+           RT tetap aktif sebagai yatim, tidak dihapus, jadi TIDAK lewat
+           tolak_wilayah. Penolakan permanen lewat log (amendemen T6.7):
+           tulis_log aksi tolak_hubungan, rincian memuat id RT + RW
+           dengan format "RT:<id> RW:<id> — ..." supaya RPC daftar
+           mengecualikan pasangan ini. Log ditulis ke wilayah RW sesi
+           (target rwId) — target RT yatim akan ditolak _boleh_wilayah
+           karena rw_induk_id-nya masih NULL. Kartu disembunyikan
+           sekarang juga lewat rtTolakHubungan. */
+        konfirmasi('Tolak hubungan RT ini?', 'RT tetap aktif sebagai RT yatim dan tidak dihapus. Hubungan ke RW ini saja yang ditolak.', 'Tolak hubungan', function () {
+          rtTolakHubungan[id] = true;
+          catatLog('tolak_hubungan', 'Tolak hubungan RT yatim RT:' + id + ' RW:' + rwId + ' — ' + labelRt, rwId);
+          toast('Hubungan ditolak — RT tetap yatim');
+          gambarVerifikasiRw(rwId);
+        });
+      } else if (aksi === 'ya') {
+        /* Konfirmasi RT menunggu (v5/v6): atomik lewat setujui_wilayah —
+           PIN sementara + kode Ketua tampil sekali lewat
+           tampilHasilReset. Untuk RT yatim menunggu, server mengisi
+           rw_induk_id ke RW sesi saat disetujui Ketua RW. */
         sbRpc('setujui_wilayah', { p_token: tokenSesi(), p_wilayah_id: id }).then(function (rows) {
           var hasil = (rows || [])[0];
           if (!hasil) { toast('Gagal mengonfirmasi RT', 'bahaya'); return; }
@@ -2053,15 +2520,23 @@
     if (daftarWilayah) isi();
     else muatWilayah().then(isi).catch(function () { var h = $('#halRw'); if (h) h.innerHTML = '<p>Tidak bisa memuat halaman RW — periksa internet.</p>'; });
   };
-  HALPUB['rw-publik'] = function (rwId) {
-    if (!rwId) return kartuAuth('Halaman RW', 'Tautan halaman RW tidak lengkap.', '<p style="color:var(--redup)">Buka halaman RW dari tautan lengkap, contoh: #/rw/&lt;id-wilayah-rw&gt;.</p>');
-    return '<div id="halRw">' + (daftarWilayah ? halamanRW(rwId) : '<p style="color:var(--redup)">Memuat halaman RW…</p>') + '</div>';
+  /* Route publik kesatuan: arg adalah SLUG (#/rw/<slug>), bukan id.
+     Slug diterjemahkan ke id lewat wilayah_dari_slug di Pasca;
+     id lama (grandfather) tetap jalan sebagai fallback. */
+  HALPUB['rw-publik'] = function (slug) {
+    if (!slug) return kartuAuth('Halaman RW', 'Tautan halaman RW tidak lengkap.', '<p style="color:var(--redup)">Buka halaman RW dari tautan lengkap, contoh: #/rw/&lt;slug-rw&gt;.</p>');
+    return '<div id="halRw">' + (daftarWilayah && cariWilayahDariSlug(slug) ? halamanRW(slug) : '<p style="color:var(--redup)">Memuat halaman RW…</p>') + '</div>';
   };
-  HALPUB['rw-publikPasca'] = function (rwId) {
-    if (!rwId) return;
-    var isi = function () { var h = $('#halRw'); if (h) { h.innerHTML = halamanRW(rwId); pasangVerifikasiRw(rwId); } };
-    if (daftarWilayah) isi();
-    else muatWilayah().then(isi).catch(function () { var h = $('#halRw'); if (h) h.innerHTML = '<p>Tidak bisa memuat halaman RW — periksa internet.</p>'; });
+  HALPUB['rw-publikPasca'] = function (slug) {
+    if (!slug) return;
+    var gagal = function () { var h = $('#halRw'); if (h) h.innerHTML = '<p>Tidak bisa memuat halaman RW — periksa internet.</p>'; };
+    muatWilayah().then(function () {
+      return selesaikanSlugRw(slug);
+    }).then(function (rwId) {
+      var h = $('#halRw'); if (!h) return;
+      h.innerHTML = halamanRW(rwId);
+      pasangVerifikasiRw(rwId);
+    }).catch(gagal);
   };
 
   /* --- Log Histori (UI 11): Admin RT (wilayahnya) + Superadmin (semua).

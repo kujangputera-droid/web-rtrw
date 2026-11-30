@@ -2128,3 +2128,32 @@ revoke insert on public.wilayah from anon;
 drop policy if exists "daftar wilayah menunggu" on public.wilayah;
 -- Kebijakan mati di v5: pendaftaran pengurus publik dihapus (GRANT INSERT-nya sudah dicabut), jadi hapus kebijakannya.
 drop policy if exists "daftar pengurus menunggu" on public.pengurus;
+
+-- ================= 7. V6 FASE 1 — KESATUAN RW, SLUG & PENCOCOKAN (30 Nov 2026) =================
+-- Acuan: PRD-v6.md (bagian 5A, 7A, 7, 9B, 9E, 9F, 9G) + WRITING-PLANS-V6 tugas T6.1.
+-- SQL LENGKAPNYA ada di berkas terpisah: migrasi-v6-fase1.sql (satu sumber,
+-- tidak diduplikasi di sini supaya tidak ada dua salinan yang bisa beda isi).
+-- STATUS: berkas migrasi SELESAI ditulis + terverifikasi parse, tetapi BELUM
+-- diterapkan ke Supabase live DB-web-rtrw. Penerapan ke live menunggu gerbang
+-- Budi/Masdan (PRD bagian 20 poin 4). Bagian lama berkas ini tidak diubah.
+-- Ringkasan isi migrasi-v6-fase1.sql:
+-- - Kolom baru wilayah: slug (unik, NOT NULL sesudah backfill), kelurahan_kunci,
+--   kecamatan_kunci (NOT NULL default ''), rw_nomor_diminta (nullable).
+--   Backfill: slug = id lama (grandfather), kunci dari kelurahan/kecamatan
+--   ternormalisasi, rw_nomor_diminta RT lama = nomor RW induk ternormalisasi.
+-- - Helper internal _kunci_teks(text) + _nomor_norm(text): SECURITY DEFINER,
+--   search_path public, extensions, TANPA GRANT (revoke dari public, sama
+--   seperti _sesi_valid/_boleh_wilayah).
+-- - RPC diubah: daftar_wilayah_pengurus (tanda tangan BARU 11 param —
+--   p_rw_nomor_diminta terakhir DEFAULT NULL; tanda tangan lama 10 param
+--   di-DROP di berkas migrasi; formula slug PRD 7A + jalur klaim UI 3.9),
+--   tambah_pengurus (admin_rw hanya wilayah RW sesi), daftar_rt_menunggu_rw
+--   (termasuk RT yatim menunggu/aktif kunci persis), setujui_wilayah
+--   (admin_rw boleh RT yatim kunci persis + isi rw_induk_id), ubah_wilayah
+--   (slug tidak berubah, kunci dihitung ulang).
+-- - RPC baru: cari_rt_calon (anon), daftar_periksa_cocok (Superadmin),
+--   hubungkan_rt_yatim, setujui_klaim_wilayah (Superadmin), ubah_kontak_saya,
+--   ubah_kontak_pengurus, wilayah_dari_slug (anon).
+-- - TIDAK ADA DROP tabel/kolom lama; id wilayah lama tidak berubah; PIN/kode
+--   hanya hash. Sesudah migrasi diterapkan ke live nanti: jalankan ulang
+--   codebase-memory-mcp index_repository supaya grafik kode sinkron.
