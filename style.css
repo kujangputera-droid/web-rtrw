@@ -564,6 +564,19 @@ html.mode-pilih [data-pilih-hover] { outline: 2px solid var(--tema-aksen) !impor
 .merek-gambar, .avatar-foto { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
 .merek-logo .merek-gambar { background: var(--permukaan); }
 .hero-foto { display: block; width: 100%; aspect-ratio: 16 / 10; object-fit: cover; border-radius: var(--r-besar) var(--r-besar) 0 0; }
+/* T6.1.4 kartu awal wilayah: pratinjau gambar terkompres di formulir
+   (daftar wilayah, Pengaturan, Ubah Wilayah) + gambar/deskripsi di
+   halaman RW. Warna dari token, tanpa animasi baru. */
+.pratinjau-gambar { margin-top: 10px; }
+.pratinjau-gambar img { display: block; width: 100%; max-width: 320px; aspect-ratio: 16 / 10; object-fit: cover; border-radius: var(--r-kecil); border: 1px solid var(--garis); }
+.pratinjau-gambar p { color: var(--redup); font-size: 13px; margin: 6px 0 0; }
+.kartu-awal-rw { margin-bottom: 16px; }
+.kartu-awal-rw p { margin: 12px 0 0; color: color-mix(in srgb, var(--teks) 82%, transparent); font-size: 15px; font-weight: 600; }
+.kartu-awal-rw p:first-child { margin-top: 0; }
+.rw-gambar { display: block; width: 100%; aspect-ratio: 16 / 9; object-fit: cover; border-radius: var(--r-kecil); }
+/* Nama lingkungan dari server bisa panjang: biarkan membungkus, jangan
+   meluber di layar sempit. */
+.pahlawan-perumahan .baris-besar { overflow-wrap: anywhere; }
 /* T2-5: rapikan galeri — auto-fill -> auto-fit supaya 4 foto mengisi penuh
    satu baris di laptop (tanpa slot kolom kosong di kanan); di 375px tetap
    1 kolom. Keterangan (figcaption) ditegaskan warnanya --teks di atas
@@ -779,4 +792,52 @@ section.kartu:has(#cadangan) .baris-aksi:last-child { border-top: 1px solid var(
 @media (prefers-reduced-motion: reduce) {
   .muncul { opacity: 1 !important; transform: none !important; }
   .kartu:hover, .btn:hover, .chip:hover { transform: none !important; }
+}
+
+/* T6.1.2 (v6.1): Kelola Wilayah baru — kartu ringkasan klik (.kw-stat),
+   kartu kesatuan dilipat (.kesatuan-kw) dengan kotak nomor RW besar
+   (.kw-ava), angka RT besar (.kw-jumlah), baris RT ringkas (.kw-baris),
+   RT yatim berbingkai merah muda dari token bahaya, penanda cocok
+   (.cocok), tombol tampil bertahap (.kw-lagi). Semua warna turunan
+   token via color-mix; tanpa animasi baru (aman reduced-motion);
+   judul/slug membungkus (overflow-wrap) supaya tidak ada scroll
+   samping di 320px. */
+.kw-ringkas { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 130px), 1fr)); gap: 10px; margin-bottom: 14px; }
+.kw-stat { text-align: left; font: inherit; cursor: pointer; background: var(--permukaan); border: 1.5px solid var(--garis); border-radius: var(--r); padding: 12px 14px; color: var(--teks); min-height: 44px; box-shadow: var(--bayang); }
+.kw-stat b { display: block; font-size: 26px; font-weight: 900; line-height: 1.1; font-variant-numeric: tabular-nums; }
+.kw-stat span { font-size: 12px; font-weight: 800; text-transform: uppercase; letter-spacing: .04em; color: var(--redup); }
+.kw-stat .kw-angka-tunggu { color: var(--aksen-teks); }
+.kw-stat[aria-pressed="true"] { border-color: var(--utama); background: var(--utama-latar); box-shadow: inset 0 0 0 1px var(--utama); }
+.kesatuan-kw { background: var(--permukaan); border: 1px solid var(--garis); border-radius: var(--r); margin-bottom: 12px; overflow: hidden; box-shadow: var(--bayang); }
+.kesatuan-kw.yatim { border-color: color-mix(in srgb, var(--bahaya) 45%, var(--garis)); }
+.kw-kepala { display: flex; align-items: center; gap: 12px; width: 100%; padding: 14px 16px; background: none; border: 0; font: inherit; color: inherit; cursor: pointer; text-align: left; min-height: 44px; }
+.kw-kepala:hover { background: var(--permukaan-2); }
+.kw-ava { width: 52px; height: 52px; border-radius: 14px; background: var(--utama); color: var(--pada-utama); display: flex; flex-direction: column; align-items: center; justify-content: center; flex: none; }
+.kw-ava small { font-size: 10px; font-weight: 800; letter-spacing: .08em; opacity: .9; }
+.kw-ava b { font-size: 19px; line-height: 1; }
+.kw-ava.tunggu { background: var(--aksen-latar); color: var(--aksen-teks); }
+.kw-ava.yatim { background: var(--bahaya-latar); color: var(--bahaya); }
+.kw-judul { flex: 1; min-width: 0; }
+.kw-nama { display: block; font-weight: 800; font-size: 16px; overflow-wrap: anywhere; }
+.kw-kecil { display: block; font-size: 13px; color: var(--redup); overflow-wrap: anywhere; }
+.kw-jumlah { text-align: center; flex: none; }
+.kw-jumlah b { display: block; font-size: 24px; line-height: 1; color: var(--utama-teks); font-variant-numeric: tabular-nums; }
+.kw-jumlah span { font-size: 11px; font-weight: 800; color: var(--redup); text-transform: uppercase; letter-spacing: .05em; }
+.kw-chev { flex: none; color: var(--redup); font-size: 18px; }
+.kw-isi { border-top: 1px solid var(--garis); padding: 4px 16px 12px; }
+.kw-baris { display: flex; align-items: center; gap: 10px; padding: 10px 0; border-bottom: 1px solid var(--garis); flex-wrap: wrap; }
+.kw-baris:last-child { border-bottom: 0; }
+.kw-baris.cocok { background: color-mix(in srgb, var(--tema-utama) 8%, transparent); border-radius: 8px; padding-left: 8px; padding-right: 8px; margin: 0 -8px; }
+.kw-ava-kecil { width: 40px; height: 40px; border-radius: 10px; background: var(--utama-latar); color: var(--utama-teks); display: flex; flex-direction: column; align-items: center; justify-content: center; flex: none; }
+.kw-ava-kecil small { font-size: 9px; font-weight: 800; letter-spacing: .08em; }
+.kw-ava-kecil b { font-size: 15px; line-height: 1; }
+.kw-aksi { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; flex: none; margin-left: auto; }
+.kw-lagi { display: block; width: 100%; padding: 12px; border: 1.5px dashed var(--garis); background: transparent; border-radius: var(--r-kecil); font: inherit; font-weight: 800; color: var(--redup); cursor: pointer; min-height: 44px; }
+.kw-lagi:hover { background: var(--permukaan-2); color: var(--teks); }
+@media (max-width: 560px) {
+  .kw-aksi { width: 100%; justify-content: flex-start; margin-left: 0; }
+  .kw-ava { width: 44px; height: 44px; }
+  .kw-jumlah b { font-size: 20px; }
+  .kw-kepala { flex-wrap: wrap; }
+  .kw-judul { flex: 1 1 140px; }
 }

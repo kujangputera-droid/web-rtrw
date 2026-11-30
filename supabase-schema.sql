@@ -221,6 +221,9 @@ create table if not exists public.wilayah (
   kecamatan text not null default '',
   kota text not null default '',
   provinsi text not null default '',
+  nama_lingkungan text not null default '',
+  deskripsi text not null default '',
+  gambar_url text not null default '',
   ketua_nama text not null default '',
   ketua_wa text not null default '',
   ketua_email text not null default '',
@@ -2157,3 +2160,297 @@ drop policy if exists "daftar pengurus menunggu" on public.pengurus;
 -- - TIDAK ADA DROP tabel/kolom lama; id wilayah lama tidak berubah; PIN/kode
 --   hanya hash. Sesudah migrasi diterapkan ke live nanti: jalankan ulang
 --   codebase-memory-mcp index_repository supaya grafik kode sinkron.
+
+-- ================= 8. V6.1 — KARTU AWAL DARI KOLOM PENDAFTARAN (30 Nov 2026) =================
+-- Acuan: PRD-v6.1.md (butir 1-2) + WRITING-PLANS-V6.1.md tugas T6.1.1.
+-- SQL migrasi untuk database yang sudah jalan ada di berkas terpisah:
+-- migrasi-v6.1.sql (satu sumber, tidak diduplikasi penuh di sini; bagian
+-- ini hanya memuat RPC final + policy storage supaya skema acuan benar
+-- untuk instalasi baru). STATUS: BELUM diterapkan ke Supabase live
+-- DB-web-rtrw; penerapan ke live menunggu gerbang Budi/Masdan.
+-- URUTAN INSTALASI BARU: berkas ini -> migrasi-v6-fase1.sql (kolom slug/
+-- kelurahan_kunci/kecamatan_kunci/rw_nomor_diminta + helper + RPC v6,
+-- diringkas di bagian 7) -> migrasi-v6.1.sql. RPC di bagian ini
+-- bergantung pada kolom + helper v6 itu (badan plpgsql baru diperiksa
+-- saat dipanggil, bukan saat dibuat).
+-- Kolom baru wilayah (nama_lingkungan, deskripsi, gambar_url, NOT NULL
+-- DEFAULT '') sudah masuk create table wilayah di bagian 4c. Backfill
+-- nama_lingkungan RT 07 = 'Perumahan Bukit Asri' untuk database yang
+-- sudah jalan ada di migrasi-v6.1.sql bagian 1.
+-- Kompatibilitas: param baru RPC di akhir tanda tangan dan ber-DEFAULT
+-- (daftar_wilayah_pengurus DEFAULT '', ubah_wilayah DEFAULT NULL supaya
+-- coalesce mempertahankan nilai lama) — app lama tetap jalan.
+
+-- daftar_wilayah_pengurus v6.1: 14 param (basis v6 fase 1 bagian 3 +
+-- p_nama_lingkungan/p_deskripsi/p_gambar_url DEFAULT '' di akhir).
+-- Jalur INSERT wilayah baru menyimpan 3 kolom baru; jalur KLAIM tidak
+-- menyimpan 3 param baru (baris wilayah aktif tidak diubah sebelum
+-- klaim disetujui Superadmin; Ketua mengisinya sesudah aktif lewat
+-- ubah_wilayah).
+drop function if exists public.daftar_wilayah_pengurus(text, text, text, text, text, text, text, text, text, text);
+drop function if exists public.daftar_wilayah_pengurus(text, text, text, text, text, text, text, text, text, text, text);
+drop function if exists public.daftar_wilayah_pengurus(text, text, text, text, text, text, text, text, text, text, text, text, text, text);
+create function public.daftar_wilayah_pengurus(p_jenis text, p_nomor text, p_kelurahan text, p_kecamatan text, p_kota text, p_provinsi text, p_ketua_nama text, p_ketua_wa text, p_ketua_email text, p_rw_induk_id text, p_rw_nomor_diminta text default null, p_nama_lingkungan text default '', p_deskripsi text default '', p_gambar_url text default '')
+returns text
+language plpgsql security definer set search_path = public as $$
+declare
+  v_slug text;
+  v_id text;
+  v_rw_nomor text;
+  v_rw_nomor_diminta text;
+  v_kel_kunci text := public._kunci_teks(p_kelurahan);
+  v_kec_kunci text := public._kunci_teks(p_kecamatan);
+  v_nomor_norm text := public._nomor_norm(p_nomor);
+  v_rw_induk text := nullif(btrim(coalesce(p_rw_induk_id, '')), '');
+  v_diminta text := nullif(btrim(coalesce(p_rw_nomor_diminta, '')), '');
+  v_existing public.wilayah%rowtype;
+begin
+  if p_jenis not in ('rt', 'rw') then
+    raise exception 'jenis wilayah harus rt atau rw';
+  end if;
+  if p_nomor is null or btrim(p_nomor) !~ '^[0-9]{1,3}$' then
+    raise exception 'nomor wilayah harus 1-3 angka';
+  end if;
+  if p_kelurahan is null or btrim(p_kelurahan) = '' then
+    raise exception 'kelurahan wajib diisi';
+  end if;
+  if v_kel_kunci = '' then
+    raise exception 'kelurahan tidak valid';
+  end if;
+  if p_ketua_nama is null or btrim(p_ketua_nama) = '' then
+    raise exception 'nama Ketua wajib diisi';
+  end if;
+  if p_ketua_wa is null or btrim(p_ketua_wa) = '' then
+    raise exception 'nomor WA Ketua wajib diisi';
+  end if;
+  if coalesce(p_ketua_email, '') <> '' and btrim(p_ketua_email) !~ '^[^[:space:]@]+@[^[:space:]@]+\.[^[:space:]@]+$' then
+    raise exception 'format email Ketua tidak benar';
+  end if;
+  if v_diminta is not null and v_diminta !~ '^[0-9]{1,3}$' then
+    raise exception 'nomor RW induk harus 1-3 angka';
+  end if;
+  if p_jenis = 'rw' then
+    if v_rw_induk is not null then
+      raise exception 'RW tidak boleh punya RW induk';
+    end if;
+    if v_diminta is not null then
+      raise exception 'RW tidak punya nomor RW induk';
+    end if;
+    v_rw_nomor_diminta := null;
+    v_slug := 'rw' || v_nomor_norm || '-' || v_kel_kunci
+              || case when v_kec_kunci <> '' then '-' || v_kec_kunci else '' end;
+  else
+    if v_rw_induk is not null then
+      select w.nomor into v_rw_nomor from public.wilayah w
+      where w.id = v_rw_induk and w.jenis = 'rw' and w.status = 'aktif';
+      if not found then
+        raise exception 'RW induk tidak ditemukan atau tidak aktif';
+      end if;
+      v_rw_nomor_diminta := public._nomor_norm(v_rw_nomor);
+    elsif v_diminta is not null then
+      v_rw_nomor_diminta := public._nomor_norm(v_diminta);
+    else
+      v_rw_nomor_diminta := null;
+    end if;
+    v_slug := 'rt' || v_nomor_norm
+              || case when v_rw_nomor_diminta is not null then '-rw' || v_rw_nomor_diminta else '' end
+              || '-' || v_kel_kunci
+              || case when v_kec_kunci <> '' then '-' || v_kec_kunci else '' end;
+  end if;
+  v_id := v_slug;
+  -- Bentrok slug/id: jalur klaim (UI 3 langkah 9) atau tolak duplikat.
+  select * into v_existing from public.wilayah w
+  where w.id = v_id or w.slug = v_slug
+  limit 1;
+  if found then
+    if v_existing.jenis <> p_jenis or v_existing.status <> 'aktif' then
+      raise exception 'wilayah sudah terdaftar';
+    end if;
+    if exists (select 1 from public.pengurus p
+               where p.wilayah_id = v_existing.id
+                 and p.peran in ('admin_rt', 'admin_rw')
+                 and p.status in ('aktif', 'menunggu')) then
+      raise exception 'wilayah sudah terdaftar';
+    end if;
+    -- Klaim: wilayah sudah ada + aktif + belum punya Ketua. Ketua
+    -- menunggu menempel ke wilayah itu; wilayah/slug tidak berubah.
+    -- v6.1: p_nama_lingkungan/p_deskripsi/p_gambar_url TIDAK disimpan
+    -- di jalur ini (baris wilayah tidak diubah sebelum klaim disetujui;
+    -- Ketua mengisinya sesudah aktif lewat ubah_wilayah).
+    -- Persetujuan klaim lewat setujui_klaim_wilayah (Superadmin).
+    insert into public.pengurus
+      (nama, jabatan, wa, email, peran, status, wilayah_id,
+       pin_hash, kode_pemulihan_hash, pin_sementara)
+    values
+      (btrim(p_ketua_nama), case when p_jenis = 'rw' then 'Ketua RW' else 'Ketua RT' end,
+       btrim(p_ketua_wa), coalesce(btrim(p_ketua_email), ''),
+       case when p_jenis = 'rw' then 'admin_rw' else 'admin_rt' end,
+       'menunggu', v_existing.id, null, null, false);
+    return v_existing.id;
+  end if;
+  begin
+    insert into public.wilayah
+      (id, jenis, nomor, kelurahan, kecamatan, kota, provinsi,
+       ketua_nama, ketua_wa, ketua_email, rw_induk_id, kode_verifikasi, status,
+       slug, kelurahan_kunci, kecamatan_kunci, rw_nomor_diminta,
+       nama_lingkungan, deskripsi, gambar_url)
+    values
+      (v_id, p_jenis, v_nomor_norm, btrim(p_kelurahan),
+       coalesce(p_kecamatan, ''), coalesce(p_kota, ''), coalesce(p_provinsi, ''),
+       btrim(p_ketua_nama), btrim(p_ketua_wa), coalesce(btrim(p_ketua_email), ''),
+       v_rw_induk, null, 'menunggu',
+       v_slug, v_kel_kunci, v_kec_kunci, v_rw_nomor_diminta,
+       coalesce(btrim(p_nama_lingkungan), ''), coalesce(btrim(p_deskripsi), ''),
+       coalesce(btrim(p_gambar_url), ''));
+  exception when unique_violation then
+    raise exception 'wilayah sudah terdaftar';
+  end;
+  insert into public.pengurus
+    (nama, jabatan, wa, email, peran, status, wilayah_id,
+     pin_hash, kode_pemulihan_hash, pin_sementara)
+  values
+    (btrim(p_ketua_nama), case when p_jenis = 'rw' then 'Ketua RW' else 'Ketua RT' end,
+     btrim(p_ketua_wa), coalesce(btrim(p_ketua_email), ''),
+     case when p_jenis = 'rw' then 'admin_rw' else 'admin_rt' end,
+     'menunggu', v_id, null, null, false);
+  return v_id;
+end;
+$$;
+grant execute on function public.daftar_wilayah_pengurus(text, text, text, text, text, text, text, text, text, text, text, text, text, text) to anon, authenticated;
+
+-- ubah_wilayah v6.1: 15 param (basis v6 fase 1 bagian 7 + 3 param baru
+-- DEFAULT NULL di akhir; NULL = nilai lama dipertahankan oleh coalesce,
+-- '' = dikosongkan). Guard token + peran superadmin/admin_rt lewat
+-- _boleh_wilayah utuh; slug tidak diubah; kunci dihitung ulang.
+-- AMENDEMEN v6.1 (T6.1.1b, keputusan koordinator): admin_rw kini BOLEH
+-- memanggil ubah_wilayah HANYA bila p_wilayah_id sama persis dengan
+-- wilayah_id sesi admin_rw itu sendiri (baris RW-nya sendiri), supaya
+-- Ketua RW bisa mengganti gambar/nama lingkungan/deskripsi RW-nya
+-- sendiri dari panel Pengaturan. admin_rw tetap DITOLAK untuk baris RT
+-- di bawahnya dan wilayah lain — penjagaan admin_rw memakai kesetaraan
+-- ketat (pola tambah_pengurus/ubah_kontak_pengurus v6 fase 1), BUKAN
+-- _boleh_wilayah, karena helper itu juga mengizinkan RT anak.
+-- Superadmin dan admin_rt tidak berubah. Tanda tangan (15 param) dan
+-- grant tidak berubah.
+drop function if exists public.ubah_wilayah(text, text, text, text, text, text, text, text, text, text, text);
+drop function if exists public.ubah_wilayah(text, text, text, text, text, text, text, text, text, text, text, text);
+drop function if exists public.ubah_wilayah(text, text, text, text, text, text, text, text, text, text, text, text, text, text, text);
+create function public.ubah_wilayah(p_token text, p_wilayah_id text, p_nomor text, p_kelurahan text, p_kecamatan text, p_kota text, p_provinsi text, p_ketua_nama text, p_ketua_wa text, p_ketua_email text, p_kode_verifikasi text, p_rw_induk_id text, p_nama_lingkungan text default null, p_deskripsi text default null, p_gambar_url text default null)
+returns boolean
+language plpgsql security definer set search_path = public as $$
+declare v_sesi record; v_ok boolean;
+begin
+  select * into v_sesi from public._sesi_valid(p_token);
+  if not found then return false; end if;
+  if v_sesi.peran in ('superadmin', 'admin_rt') then
+    if not public._boleh_wilayah(v_sesi.peran, v_sesi.wilayah_id, p_wilayah_id) then
+      return false;
+    end if;
+  elsif v_sesi.peran = 'admin_rw' then
+    -- AMENDEMEN v6.1: hanya baris RW-nya sendiri (kesetaraan ketat,
+    -- bukan _boleh_wilayah — RT anak tetap ditolak).
+    if p_wilayah_id is distinct from v_sesi.wilayah_id then return false; end if;
+  else
+    return false;
+  end if;
+  update public.wilayah
+  set nomor = coalesce(p_nomor, nomor),
+      kelurahan = coalesce(p_kelurahan, kelurahan),
+      kecamatan = coalesce(p_kecamatan, kecamatan),
+      kelurahan_kunci = public._kunci_teks(coalesce(p_kelurahan, kelurahan)),
+      kecamatan_kunci = public._kunci_teks(coalesce(p_kecamatan, kecamatan)),
+      kota = coalesce(p_kota, kota),
+      provinsi = coalesce(p_provinsi, provinsi),
+      ketua_nama = coalesce(p_ketua_nama, ketua_nama),
+      ketua_wa = coalesce(p_ketua_wa, ketua_wa),
+      ketua_email = coalesce(p_ketua_email, ketua_email),
+      kode_verifikasi = nullif(p_kode_verifikasi, ''),
+      rw_induk_id = nullif(p_rw_induk_id, ''),
+      nama_lingkungan = coalesce(p_nama_lingkungan, nama_lingkungan),
+      deskripsi = coalesce(p_deskripsi, deskripsi),
+      gambar_url = coalesce(p_gambar_url, gambar_url)
+  where id = p_wilayah_id
+  returning true into v_ok;
+  return coalesce(v_ok, false);
+end;
+$$;
+grant execute on function public.ubah_wilayah(text, text, text, text, text, text, text, text, text, text, text, text, text, text, text) to anon, authenticated;
+
+-- wilayah_dari_slug v6.1: basis v6 fase 1 bagian 14 + 3 kolom baru di
+-- akhir tipe kembalian (nama_lingkungan, deskripsi, gambar_url) untuk
+-- hero halaman publik. Hanya wilayah AKTIF; fallback id lama diterima.
+drop function if exists public.wilayah_dari_slug(text);
+create function public.wilayah_dari_slug(p_slug text)
+returns table (id text, jenis text, nomor text, kelurahan text, kecamatan text,
+               kota text, provinsi text, ketua_nama text, ketua_wa text,
+               ketua_email text, rw_induk_id text, status text, slug text,
+               nama_lingkungan text, deskripsi text, gambar_url text)
+language plpgsql security definer set search_path = public as $$
+begin
+  if p_slug is null or btrim(p_slug) = '' then return; end if;
+  return query
+  select w.id, w.jenis, w.nomor, w.kelurahan, w.kecamatan, w.kota, w.provinsi,
+         w.ketua_nama, w.ketua_wa, w.ketua_email, w.rw_induk_id, w.status, w.slug,
+         w.nama_lingkungan, w.deskripsi, w.gambar_url
+  from public.wilayah w
+  where (w.slug = btrim(p_slug) or w.id = btrim(p_slug))
+    and w.status = 'aktif'
+  limit 1;
+end;
+$$;
+grant execute on function public.wilayah_dari_slug(text) to anon, authenticated;
+
+-- daftar_semua_wilayah v6.1: basis AMENDEMEN REVIEWER R9 di
+-- migrasi-v6-fase1.sql (khusus Superadmin, bertoken) + 3 kolom baru di
+-- akhir tipe kembalian untuk Kelola Wilayah + form Ubah Wilayah.
+-- AMENDEMEN v6.1 (T6.1.1b, keputusan koordinator): kolom slug ikut
+-- dikembalikan, posisi ke-13 (sesudah status, sebelum 3 kolom baru —
+-- urutan sama persis dengan wilayah_dari_slug). Total kolom kembalian
+-- 16. Fungsi tetap khusus Superadmin, tanda tangan param (p_token)
+-- tidak berubah.
+drop function if exists public.daftar_semua_wilayah();
+drop function if exists public.daftar_semua_wilayah(text);
+create function public.daftar_semua_wilayah(p_token text)
+returns table (id text, jenis text, nomor text, kelurahan text, kecamatan text,
+               kota text, provinsi text, ketua_nama text, ketua_wa text,
+               ketua_email text, rw_induk_id text, status text, slug text,
+               nama_lingkungan text, deskripsi text, gambar_url text)
+language plpgsql security definer set search_path = public as $$
+declare v_sesi record;
+begin
+  select * into v_sesi from public._sesi_valid(p_token);
+  if not found then return; end if;
+  if v_sesi.peran <> 'superadmin' then return; end if;
+  return query
+  select w.id, w.jenis, w.nomor, w.kelurahan, w.kecamatan, w.kota, w.provinsi,
+         w.ketua_nama,
+         case when v_sesi.peran = 'pengurus' then '' else w.ketua_wa end,
+         case when v_sesi.peran = 'pengurus' then '' else w.ketua_email end,
+         w.rw_induk_id, w.status, w.slug,
+         w.nama_lingkungan, w.deskripsi, w.gambar_url
+  from public.wilayah w
+  order by w.jenis, w.kelurahan, w.nomor;
+end;
+$$;
+grant execute on function public.daftar_semua_wilayah(text) to anon, authenticated;
+
+-- Storage v6.1: bucket rtrw-foto (dibuat di bagian 3) dibatasi 2 MB +
+-- mime gambar, policy INSERT anon khusus bucket itu untuk unggah gambar
+-- hero (folder per slug, nama berkas baru tiap upload — diatur
+-- frontend). TIDAK ADA policy update/delete anon. Policy baca publik
+-- "baca publik rtrw-foto" di bagian 3 tidak diduplikat.
+update storage.buckets
+set file_size_limit = 2097152,
+    allowed_mime_types = array['image/jpeg', 'image/png', 'image/webp', 'image/gif']
+where id = 'rtrw-foto';
+
+drop policy if exists "unggah publik rtrw-foto" on storage.objects;
+create policy "unggah publik rtrw-foto" on storage.objects
+  for insert to anon with check (bucket_id = 'rtrw-foto');
+
+-- Ringkasan v6.1: 3 kolom baru wilayah + RPC final di atas + storage.
+-- RPC lain yang mengembalikan baris wilayah dicek dan TIDAK diubah:
+-- daftar_rt_menunggu_rw, daftar_periksa_cocok (admin/bertoken, bukan
+-- tampilan publik), cari_rt_calon (daftar calon saat RW mendaftar);
+-- SELECT langsung anon "baca wilayah aktif" (muatWilayah) otomatis
+-- membaca kolom baru. TIDAK ADA DROP tabel/kolom lama.
