@@ -59,11 +59,16 @@ window.buatDataContoh = function () {
     return { id: 'kk' + (i + 1), noKK: '32730502' + String(10 + i).padStart(2, '0') + String(4000 + i * 37).padStart(6, '0'), kepala: k[0], alamat: k[2], status: k[3], wa: '62812000' + String(1100 + i * 7), anggota: anggota, dibuat: tgl(-8, 1) };
   });
 
-  /* Contoh field v7 per KK (opsional): bulanMulai = bulan pertama KK ditagih
-     ('YYYY-MM'); boleh lebih awal dari tanggal dibuat untuk tunggakan awal
-     sebelum web dipakai. bulanNunggakAwal = bulan yang sama, atau jumlah
-     bulan nunggak sebelum KK dibuat. kk1 di bawah netral (= iuranMulai). */
-  kk[0].bulanMulai = bk(-5);
+  /* Contoh field v8 per KK (opsional): hutangAwalNominal = total hutang
+     lama sebelum web dipakai dalam rupiah (>= 0) dari buku manual +
+     hutangAwalKet = keterangannya (wajib bila nominal diisi, contoh
+     'tunggakan iuran selama 1 tahun'). Bukan tagihan per bulan.
+     bulanMulai ('YYYY-MM') hanya dihormati bila LEBIH AKHIR dari bulan
+     dasar (KK mulai ditagih belakangan); isian bulan pra-dasar lama
+     (bulanMulai/bulanNunggakAwal) dikonversi migrasi v8 menjadi hutang
+     lama dan tidak lagi dibaca hitungan. */
+  kk[12].hutangAwalNominal = 100000;
+  kk[12].hutangAwalKet = 'Tunggakan iuran sebelum web dipakai (contoh)';
 
   // Iuran 6 bulan terakhir. Beberapa KK sengaja menunggak supaya fitur pengingat terlihat.
   var iuran = {}, nominal = 50000;
@@ -120,15 +125,16 @@ window.buatDataContoh = function () {
       { jabatan: 'Bendahara', nama: 'Yuni Kartika', wa: '6281200001128' },
       { jabatan: 'Sie Keamanan', nama: 'Eko Prasetyo', wa: '6281200001170' }
     ],
-    /* Struktur keuangan v7 (PRD-v7 9A): pembayaran = 1 transaksi uang per KK
+    /* Struktur keuangan v8 (PRD-v8 9A): pembayaran = 1 transaksi uang per KK
        {id, kkId, jenis:'iuran'|'tarikan', tarikanId?, jumlah, tgl, ket,
-       alokasi:[{bulan,jumlah}], kredit, wilayah, wilayahId, kasId, ref,
-       batal, sumber, dibuat}; tarikan = {id, nama, targetPerKK|null,
-       tglMulai, status:'terbuka'|'ditutup', ket, wilayah};
+       alokasi:[{bulan,jumlah}], alokasiHutangLama, kredit, wilayah,
+       wilayahId, kasId, ref, batal, sumber, dibuat}; hutang lama per KK
+       = kk.hutangAwalNominal + kk.hutangAwalKet; tarikan = {id, nama,
+       targetPerKK|null, tglMulai, status:'terbuka'|'ditutup', ket, wilayah};
        riwayatNominal = [{berlaku:'YYYY-MM', nominal}] per wilayah RT.
        Di data contoh pembayaran sengaja kosong: migrasi() di app.js
        menurunkan pembayaran dari iuran+kas lama di atas (sekali jalan,
-       ditandai versiKeuangan=7), sama seperti data pengguna v6.1. */
+       ditandai versiKeuangan=8), sama seperti data pengguna v6.1/v7. */
     kk: kk, iuran: iuran, kas: kas, info: info,
     pembayaran: [], tarikan: [],
     riwayatNominal: [{ berlaku: bk(-5), nominal: nominal }],

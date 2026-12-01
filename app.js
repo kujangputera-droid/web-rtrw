@@ -92,8 +92,11 @@
     /* v7: model keuangan baru (pembayaran/alokasi/tarikan/riwayat nominal).
        Sekali jalan, ditandai versiKeuangan=7 di dalam migrasiKeuanganV7();
        hanya menambah/menurunkan, field lama (iuran/kas) tidak dihapus.
+       v8: hutang lama nominal+keterangan menggantikan tunggakan awal
+       berbasis bulan (migrasiKeuanganV8, versiKeuangan=8).
        Jalur pulih JSON dan muat data contoh sama-sama lewat migrasi() ini. */
     migrasiKeuanganV7(d);
+    migrasiKeuanganV8(d);
     d.versi = VERSI;
     return d;
   }
@@ -120,7 +123,10 @@
      simpan (di mock diganti tiruan). Keputusan terkunci: Q10 ubah
      nominal ditolak bila bulan berlaku sudah ada alokasi; Q11 lebih
      bayar = kredit KK untuk bulan berikut; Q6 tanggal mundur boleh,
-     tanggal masa depan ditolak. Batas jujur tahap lokal: buku kas
+     tanggal masa depan ditolak. v8 (PRD-v8 9A-9D): hutang lama per KK
+     (hutangAwalNominal/hutangAwalKet) + alokasiHutangLama per pembayaran;
+     bayar dinamis dan kredit melunasi hutang lama paling dulu, bayar
+     per bulan tidak menyentuhnya. Batas jujur tahap lokal: buku kas
      dibedakan logis 'rt'/'rw' (+ wilayahId sesi bila ada); data lama
      tanpa wilayah dianggap buku RT. Pemisahan per id wilayah server
      menyusul di Fase 2. */
@@ -141,19 +147,17 @@
     if (r.length) return Number(r[0].nominal) || 0;
     return Number((D.pengaturan || {}).iuran) || 0;
   }
-  /* Bulan pertama KK ditagih. bulanMulai eksplisit menang (boleh lebih
-     awal dari tanggal dibuat = tunggakan awal). bulanNunggakAwal angka
-     = jumlah bulan nunggak sebelum bulan dasar (yang lebih akhir di
-     antara iuranMulai wilayah dan bulan KK dibuat). Tanpa keduanya,
-     KK tidak ditagih bulan sebelum dibuat. */
+  /* Bulan pertama KK ditagih (v8). Dasar = yang lebih akhir di antara
+     iuranMulai wilayah dan bulan KK dibuat. bulanMulai eksplisit yang
+     valid dan LEBIH AKHIR dari dasar tetap menang (KK mulai ditagih
+     belakangan). bulanMulai <= dasar dan bulanNunggakAwal tidak lagi
+     membuat tagihan pra-dasar (sudah dikonversi migrasi v8 menjadi
+     hutang lama nominal). Tanpa isian, perilaku sama seperti v7. */
   function bulanMulaiKK(kk) {
-    var eksplisit = kk.bulanMulai || (typeof kk.bulanNunggakAwal === 'string' ? kk.bulanNunggakAwal : '');
-    if (bulanValidV7(eksplisit)) return eksplisit;
     var mulaiWilayah = (D.pengaturan || {}).iuranMulai || bulanKey();
     var dibuat = kk.dibuat ? String(kk.dibuat).slice(0, 7) : '';
     var dasar = dibuat && dibuat > mulaiWilayah ? dibuat : mulaiWilayah;
-    var n = Number(kk.bulanNunggakAwal);
-    if (isFinite(n) && n > 0) return geserBulan(dasar, -Math.floor(n));
+    if (bulanValidV7(kk.bulanMulai) && String(kk.bulanMulai) > dasar) return String(kk.bulanMulai);
     return dasar;
   }
   function bulanTagihanKK(kk, sampaiBulan) {
@@ -165,15 +169,41 @@
   function pembayaranAktifV7(kkId, jenis) {
     return (D.pembayaran || []).filter(function (p) { return !p.batal && p.kkId === kkId && (!jenis || p.jenis === jenis); });
   }
+  /* Hutang lama per KK (v8): 1 nominal rupiah + keterangan dari buku
+     manual, bukan tagihan per bulan. terbayar = jumlah alokasiHutangLama
+     pembayaran iuran aktif ditambah kredit dinamis yang terpakai ke
+     hutang lama (dihitung hitungTagihanV7). Kredit dari bayar per
+     bulan/bulan tujuan (sumber 'tetap') TIDAK menyentuh hutang lama
+     (PRD 7A/9C). Tanpa nominal > 0: status 'tidakada', semua 0. */
+  function hutangLamaKK(kk) {
+    var h = hitungTagihanV7(kk).hutangLama;
+    return { nominal: h.nominal, terbayar: h.terbayar, sisa: h.sisa, status: h.status };
+  }
   /* Tagihan per bulan: alokasi tersimpan per pembayaran, lalu kredit
-     (lebih bayar Q11) dipakai berurutan ke bulan tertua yang masih
-     bersisa. sisaKredit = kredit yang belum terpakai sampai bulan itu. */
+     (lebih bayar Q11) dipisah per sumber pembayaran (T8.6): kredit
+     dinamis (tanpa bulan tujuan: sumber !== 'tetap', termasuk
+     'dinamis'/'migrasi') dipakai ke hutang lama dulu; kredit bulan
+     tujuan (sumber 'tetap') TIDAK ke hutang lama. Bulan-bulan memakai
+     sisa kredit dinamis lalu kredit bulan tujuan, berurutan ke bulan
+     tertua yang masih bersisa. sisaKredit = total kredit (kedua
+     sumber) yang belum terpakai sesudah hutang lama + bulan sampai
+     bulan itu. Hasil lama (baris + sisaKredit) utuh, hanya ditambah
+     hutangLama. */
   function hitungTagihanV7(kk, sampaiBulan) {
-    var pin = {}, kredit = 0;
+    var pin = {}, kreditHutang = 0, kreditBulan = 0, terbayarHutangDasar = 0;
     pembayaranAktifV7(kk.id, 'iuran').forEach(function (p) {
       (p.alokasi || []).forEach(function (a) { pin[a.bulan] = (pin[a.bulan] || 0) + (Number(a.jumlah) || 0); });
-      kredit += Number(p.kredit) || 0;
+      terbayarHutangDasar += Number(p.alokasiHutangLama) || 0;
+      if (p.sumber === 'tetap') kreditBulan += Number(p.kredit) || 0;
+      else kreditHutang += Number(p.kredit) || 0;
     });
+    var nominalHutang = Math.max(Math.floor(Number(kk.hutangAwalNominal) || 0), 0);
+    var kreditKeHutang = Math.min(Math.max(nominalHutang - terbayarHutangDasar, 0), kreditHutang);
+    kreditHutang -= kreditKeHutang;
+    var kredit = kreditHutang + kreditBulan;
+    var terbayarHutang = nominalHutang > 0 ? terbayarHutangDasar + kreditKeHutang : 0;
+    var sisaHutang = Math.max(nominalHutang - terbayarHutang, 0);
+    var statusHutang = nominalHutang <= 0 ? 'tidakada' : (sisaHutang <= 0 ? 'lunas' : (terbayarHutang > 0 ? 'sebagian' : 'belum'));
     var baris = bulanTagihanKK(kk, sampaiBulan).map(function (b) {
       var nominal = nominalBerlaku(b), terbayar = pin[b] || 0;
       return { bulan: b, nominal: nominal, terbayar: terbayar, sisa: Math.max(nominal - terbayar, 0), status: 'belum' };
@@ -182,18 +212,20 @@
       if (kredit > 0 && r.sisa > 0) { var pakai = Math.min(r.sisa, kredit); r.terbayar += pakai; r.sisa -= pakai; kredit -= pakai; }
       r.status = r.sisa <= 0 ? 'lunas' : (r.terbayar > 0 ? 'sebagian' : 'belum');
     });
-    return { baris: baris, sisaKredit: kredit };
+    return { baris: baris, sisaKredit: kredit, hutangLama: { nominal: nominalHutang, terbayar: terbayarHutang, sisa: sisaHutang, status: statusHutang, ket: kk.hutangAwalKet || '' } };
   }
   function tagihanKK(kk, sampaiBulan) { return hitungTagihanV7(kk, sampaiBulan).baris; }
   function statusBulan(kk, bulan) {
     var r = tagihanKK(kk, bulan).filter(function (x) { return x.bulan === bulan; })[0];
     return r ? r.status : null;
   }
-  /* Sisa bersih KK: total sisa tagihan dikurangi kredit belum terpakai.
-     Negatif berarti KK punya lebih bayar (kredit) untuk bulan berikut. */
+  /* Sisa bersih KK: sisa hutang lama + total sisa tagihan bulan
+     dikurangi kredit belum terpakai. Negatif berarti KK punya lebih
+     bayar (kredit) untuk bulan berikut. totalTunggakan ikut lewat
+     fungsi ini (tidak dihitung dobel). */
   function sisaKK(kk, sampaiBulan) {
     var h = hitungTagihanV7(kk, sampaiBulan);
-    return h.baris.reduce(function (s, r) { return s + r.sisa; }, 0) - h.sisaKredit;
+    return h.hutangLama.sisa + h.baris.reduce(function (s, r) { return s + r.sisa; }, 0) - h.sisaKredit;
   }
   function kreditKK(kk, sampaiBulan) { return hitungTagihanV7(kk, sampaiBulan).sisaKredit; }
   function totalTunggakan(sampaiBulan) {
@@ -208,18 +240,27 @@
     }, 0);
   }
   /* Pratinjau alokasi bayar dinamis (tanpa menyimpan): uang dipakai ke
-     bulan tertua yang masih bersisa dulu. lebihBayar = kredit (Q11). */
+     sisa hutang lama dulu, lalu bulan tertua yang masih bersisa.
+     lebihBayar = kredit (Q11). Bentuk lama (alokasi, sesudah,
+     sisaSesudah, lebihBayar) utuh, ditambah alokasiHutangLama +
+     hutangLamaSesudah; sisaSesudah sudah termasuk sisa hutang lama. */
   function alokasiPembayaran(kk, jumlah, bulanSampai) {
     var uang = Math.floor(Number(jumlah) || 0); if (uang < 0) uang = 0;
-    var alokasi = [], sisaSesudah = 0;
-    var sesudah = tagihanKK(kk, bulanSampai).map(function (r) {
+    var hitung = hitungTagihanV7(kk, bulanSampai);
+    var alokasiHutangLama = Math.min(uang, hitung.hutangLama.sisa);
+    uang -= alokasiHutangLama;
+    var terbayarHutangSesudah = hitung.hutangLama.terbayar + alokasiHutangLama;
+    var sisaHutangSesudah = hitung.hutangLama.sisa - alokasiHutangLama;
+    var hutangLamaSesudah = { nominal: hitung.hutangLama.nominal, terbayar: terbayarHutangSesudah, sisa: sisaHutangSesudah, status: hitung.hutangLama.nominal <= 0 ? 'tidakada' : (sisaHutangSesudah <= 0 ? 'lunas' : (terbayarHutangSesudah > 0 ? 'sebagian' : 'belum')) };
+    var alokasi = [], sisaSesudah = sisaHutangSesudah;
+    var sesudah = hitung.baris.map(function (r) {
       var tambah = 0;
       if (uang > 0 && r.sisa > 0) { tambah = Math.min(r.sisa, uang); uang -= tambah; alokasi.push({ bulan: r.bulan, jumlah: tambah }); }
       var terbayar = r.terbayar + tambah, sisa = r.sisa - tambah;
       sisaSesudah += sisa;
       return { bulan: r.bulan, nominal: r.nominal, terbayar: terbayar, sisa: sisa, status: sisa <= 0 ? 'lunas' : (terbayar > 0 ? 'sebagian' : 'belum') };
     });
-    return { alokasi: alokasi, sesudah: sesudah, sisaSesudah: sisaSesudah, lebihBayar: uang };
+    return { alokasi: alokasi, sesudah: sesudah, sisaSesudah: sisaSesudah, lebihBayar: uang, alokasiHutangLama: alokasiHutangLama, hutangLamaSesudah: hutangLamaSesudah };
   }
   /* D.iuran lama = turunan: bulan Lunas berisi tanggal bayar terakhir,
      bulan lain kosong. Layar/CSV lama membaca ini sampai diganti T7.3. */
@@ -241,9 +282,10 @@
     });
   }
   /* 1 pembayaran iuran = tepat 1 baris kas masuk (anti dobel 9C).
-     Tanpa bulanTujuan: alokasi bulan tertua (bayar dinamis). Dengan
-     bulanTujuan: alokasi ke bulan itu saja (jalur tetap per bulan),
-     kelebihan di atas sisa bulan itu menjadi kredit. */
+     Tanpa bulanTujuan: alokasi hutang lama dulu lalu bulan tertua
+     (bayar dinamis). Dengan bulanTujuan: alokasi ke bulan itu saja
+     (jalur tetap per bulan, tidak menyentuh hutang lama), kelebihan
+     di atas sisa bulan itu menjadi kredit. */
   function buatPembayaranIuran(kkId, jumlah, tgl, ket, bulanTujuan) {
     var kk = kkDariIdV7(kkId);
     if (!kk) return { ok: false, pesan: 'KK tidak ditemukan.' };
@@ -252,7 +294,7 @@
     var tanggal = tgl || hariIni();
     if (!tglValidV7(tanggal)) return { ok: false, pesan: 'Tanggal bayar tidak valid.' };
     if (tanggal > hariIni()) return { ok: false, pesan: 'Tanggal bayar tidak boleh di masa depan.' };
-    var alokasi, kredit;
+    var alokasi, kredit, alokasiHutangLama = 0;
     if (bulanTujuan) {
       if (!bulanValidV7(bulanTujuan)) return { ok: false, pesan: 'Bulan tujuan tidak valid.' };
       var baris = tagihanKK(kk).filter(function (r) { return r.bulan === bulanTujuan; })[0];
@@ -262,11 +304,11 @@
       alokasi = [{ bulan: bulanTujuan, jumlah: pakai }]; kredit = jml - pakai;
     } else {
       var pratinjau = alokasiPembayaran(kk, jml, bulanKey());
-      alokasi = pratinjau.alokasi; kredit = pratinjau.lebihBayar;
+      alokasi = pratinjau.alokasi; kredit = pratinjau.lebihBayar; alokasiHutangLama = pratinjau.alokasiHutangLama || 0;
     }
     var pid = idBaru('pb'), kid = idBaru('ks');
     var dasarKet = bulanTujuan ? 'Iuran ' + bulanTujuan + ' — ' + kk.kepala : 'Iuran — ' + kk.kepala;
-    var p = { id: pid, kkId: kkId, jenis: 'iuran', jumlah: jml, tgl: tanggal, ket: ket || '', alokasi: alokasi, kredit: kredit, wilayah: 'rt', wilayahId: wilayahSesiAman(), kasId: kid, ref: bulanTujuan ? 'iuran:' + bulanTujuan + ':' + kkId : 'pembayaran:' + pid, batal: false, sumber: bulanTujuan ? 'tetap' : 'dinamis', dibuat: hariIni() };
+    var p = { id: pid, kkId: kkId, jenis: 'iuran', jumlah: jml, tgl: tanggal, ket: ket || '', alokasi: alokasi, alokasiHutangLama: alokasiHutangLama, kredit: kredit, wilayah: 'rt', wilayahId: wilayahSesiAman(), kasId: kid, ref: bulanTujuan ? 'iuran:' + bulanTujuan + ':' + kkId : 'pembayaran:' + pid, batal: false, sumber: bulanTujuan ? 'tetap' : 'dinamis', dibuat: hariIni() };
     D.pembayaran = D.pembayaran || []; D.pembayaran.push(p);
     D.kas = D.kas || [];
     D.kas.push({ id: kid, tgl: tanggal, jenis: 'masuk', kategori: 'Iuran', ket: ket ? dasarKet + ' · ' + ket : dasarKet, jumlah: jml, ref: p.ref, pembayaranId: pid, wilayah: 'rt', wilayahId: p.wilayahId });
@@ -289,11 +331,14 @@
      bulan itu dari pembayaran terkait — pembayaran dinamis multi-bulan
      tidak ikut batal seluruhnya. Alokasi bulan itu dihapus, jumlah
      pembayaran + baris kas terhubung berkurang sebesar alokasi itu,
-     kredit pembayaran tidak diubah (tetap dipakai FIFO oleh
-     hitungTagihanV7 ke bulan tertua bersisa, jadi tidak hilang/dobel
-     dan jumlah = alokasi + kredit tetap utuh). Bila alokasi tersisa
-     kosong, pembayaran dibatalkan penuh + baris kas dihapus — sama
-     persis dengan batalPembayaran (jalur tetap 1 bulan tidak berubah). */
+     kredit pembayaran tidak diubah (tetap dipakai oleh
+     hitungTagihanV7 sesuai sumbernya: kredit dinamis ke hutang lama
+     lalu bulan tertua, kredit bulan tujuan hanya ke bulan, jadi
+     tidak hilang/dobel dan jumlah = alokasi bulan + alokasiHutangLama
+     + kredit tetap utuh; alokasiHutangLama tidak disentuh). Bila tidak
+     ada alokasi bulan lain dan tidak ada alokasi hutang lama,
+     pembayaran dibatalkan penuh + baris kas dihapus — sama persis
+     dengan batalPembayaran (jalur tetap 1 bulan tidak berubah). */
   function batalAlokasiBulan(pembayaranId, bulan) {
     var p = (D.pembayaran || []).filter(function (x) { return x.id === pembayaranId; })[0];
     if (!p) return { ok: false, pesan: 'Pembayaran tidak ditemukan.' };
@@ -301,8 +346,8 @@
     if (p.jenis !== 'iuran') return { ok: false, pesan: 'Hanya pembayaran iuran yang punya alokasi bulan.' };
     var jmlBatal = (p.alokasi || []).filter(function (a) { return a.bulan === bulan; }).reduce(function (s, a) { return s + (Number(a.jumlah) || 0); }, 0);
     if (jmlBatal <= 0) return { ok: false, pesan: 'Tidak ada alokasi bulan itu pada pembayaran ini.' };
-    var adaBulanLain = (p.alokasi || []).some(function (a) { return a.bulan !== bulan; });
-    if (!adaBulanLain) {
+    var adaSisaLain = (p.alokasi || []).some(function (a) { return a.bulan !== bulan; }) || (Number(p.alokasiHutangLama) || 0) > 0;
+    if (!adaSisaLain) {
       var hasilPenuh = batalPembayaran(pembayaranId);
       if (hasilPenuh.ok) hasilPenuh.jumlahDibatalkan = jmlBatal;
       return hasilPenuh;
@@ -401,7 +446,7 @@
     if (!tglValidV7(tanggal)) return { ok: false, pesan: 'Tanggal bayar tidak valid.' };
     if (tanggal > hariIni()) return { ok: false, pesan: 'Tanggal bayar tidak boleh di masa depan.' };
     var pid = idBaru('pb'), kid = idBaru('ks');
-    var p = { id: pid, kkId: kkId, jenis: 'tarikan', tarikanId: tarikanId, jumlah: jml, tgl: tanggal, ket: ket || '', alokasi: [], kredit: 0, wilayah: 'rt', wilayahId: wilayahSesiAman(), kasId: kid, ref: 'pembayaran:' + pid, batal: false, sumber: 'tarikan', dibuat: hariIni() };
+    var p = { id: pid, kkId: kkId, jenis: 'tarikan', tarikanId: tarikanId, jumlah: jml, tgl: tanggal, ket: ket || '', alokasi: [], alokasiHutangLama: 0, kredit: 0, wilayah: 'rt', wilayahId: wilayahSesiAman(), kasId: kid, ref: 'pembayaran:' + pid, batal: false, sumber: 'tarikan', dibuat: hariIni() };
     D.pembayaran = D.pembayaran || []; D.pembayaran.push(p);
     D.kas = D.kas || [];
     D.kas.push({ id: kid, tgl: tanggal, jenis: 'masuk', kategori: t.nama, ket: 'Tarikan ' + t.nama + ' — ' + kk.kepala + (ket ? ' · ' + ket : ''), jumlah: jml, ref: p.ref, pembayaranId: pid, wilayah: 'rt', wilayahId: p.wilayahId });
@@ -476,7 +521,7 @@
     d.pembayaran = d.pembayaran || []; d.tarikan = d.tarikan || [];
     d.riwayatNominal = d.riwayatNominal || []; d.kategoriTambahan = d.kategoriTambahan || [];
     d.logMigrasi = d.logMigrasi || []; d.kas = d.kas || []; d.iuran = d.iuran || {}; d.kk = d.kk || [];
-    if (d.versiKeuangan === 7) return d;
+    if (Number(d.versiKeuangan) >= 7) return d;
     if (!d.riwayatNominal.length) {
       d.riwayatNominal.push({ berlaku: (d.pengaturan && d.pengaturan.iuranMulai) || bulanKey(), nominal: Number(d.pengaturan && d.pengaturan.iuran) || 0 });
     }
@@ -492,12 +537,77 @@
         var ref = 'iuran:' + b + ':' + kkId, barisKas = kasPerRef[ref];
         var jumlah = barisKas ? (Number(barisKas.jumlah) || 0) : (Number(d.pengaturan && d.pengaturan.iuran) || 0);
         var pid = idBaru('pb');
-        d.pembayaran.push({ id: pid, kkId: kkId, jenis: 'iuran', jumlah: jumlah, tgl: (barisKas && barisKas.tgl) || tglLama || hariIni(), ket: barisKas ? (barisKas.ket || '') : ('Iuran ' + b + ' — ' + (kkAda[kkId].kepala || '') + ' (migrasi v7)'), alokasi: [{ bulan: b, jumlah: jumlah }], kredit: 0, wilayah: 'rt', wilayahId: '', kasId: barisKas ? barisKas.id : '', ref: ref, batal: false, sumber: 'migrasi', dibuat: hariIni() });
+        d.pembayaran.push({ id: pid, kkId: kkId, jenis: 'iuran', jumlah: jumlah, tgl: (barisKas && barisKas.tgl) || tglLama || hariIni(), ket: barisKas ? (barisKas.ket || '') : ('Iuran ' + b + ' — ' + (kkAda[kkId].kepala || '') + ' (migrasi v7)'), alokasi: [{ bulan: b, jumlah: jumlah }], alokasiHutangLama: 0, kredit: 0, wilayah: 'rt', wilayahId: '', kasId: barisKas ? barisKas.id : '', ref: ref, batal: false, sumber: 'migrasi', dibuat: hariIni() });
         if (barisKas) barisKas.pembayaranId = pid;
         else d.logMigrasi.push('Migrasi v7: lunas ' + b + ' (' + kkId + ') tanpa baris kas pasangan; pembayaran dicatat dari nominal pengaturan, saldo tidak diubah.');
       });
     });
     d.versiKeuangan = 7;
+    return d;
+  }
+  /* Pembantu migrasi v8: bekerja pada d langsung (bukan D global)
+     mengikuti pola migrasiKeuanganV7, supaya cadangan JSON v7 yang
+     dipulihkan lewat migrasi() ikut terkonversi jalur yang sama. */
+  function dasarDariD(d, kk) {
+    var mulaiWilayah = (d.pengaturan || {}).iuranMulai || bulanKey();
+    var dibuat = kk.dibuat ? String(kk.dibuat).slice(0, 7) : '';
+    return dibuat && dibuat > mulaiWilayah ? dibuat : mulaiWilayah;
+  }
+  function bulanMulaiLamaDariD(d, kk, dasar) {
+    var eksplisit = kk.bulanMulai || (typeof kk.bulanNunggakAwal === 'string' ? kk.bulanNunggakAwal : '');
+    if (bulanValidV7(eksplisit)) return String(eksplisit);
+    var n = Number(kk.bulanNunggakAwal);
+    if (isFinite(n) && n > 0) return geserBulan(dasar, -Math.floor(n));
+    return dasar;
+  }
+  function nominalDariD(d, bulan) {
+    var r = (d.riwayatNominal || []).slice().sort(function (a, b) { return String(a.berlaku).localeCompare(String(b.berlaku)); });
+    var hasil = null;
+    r.forEach(function (x) { if (String(x.berlaku) <= String(bulan)) hasil = x; });
+    if (hasil) return Number(hasil.nominal) || 0;
+    if (r.length) return Number(r[0].nominal) || 0;
+    return Number((d.pengaturan || {}).iuran) || 0;
+  }
+  /* Migrasi v7 ke v8 sekali jalan, idempoten (9D v8): bulan pra-dasar
+     (dari bulanMulaiKK lama sampai sebelum bulan dasar baru) menjadi
+     hutang lama nominal dari riwayat nominal; alokasi pra-dasar dipindah
+     ke alokasiHutangLama pada pembayaran yang sama (termasuk pembayaran
+     batal supaya riwayat konsisten; yang batal tidak berpengaruh ke
+     sisa). Jumlah/tanggal pembayaran dan baris kas tidak diubah, saldo
+     kas sama persis. bulanMulai lebih akhir dari dasar tetap jadi bulan
+     mulai (pra-dasar kosong, dilewati). Field lama tidak dihapus. */
+  function migrasiKeuanganV8(d) {
+    d.pembayaran = d.pembayaran || []; d.kk = d.kk || [];
+    d.riwayatNominal = d.riwayatNominal || []; d.logMigrasi = d.logMigrasi || [];
+    if (Number(d.versiKeuangan) >= 8) return d;
+    d.kk.forEach(function (kk) {
+      var dasar = dasarDariD(d, kk);
+      var mulaiLama = bulanMulaiLamaDariD(d, kk, dasar);
+      var pra = mulaiLama < dasar ? daftarBulanV7(mulaiLama, geserBulan(dasar, -1)) : [];
+      if (!pra.length) return;
+      var nominalTotal = pra.reduce(function (s, b) { return s + nominalDariD(d, b); }, 0);
+      var praSet = {};
+      pra.forEach(function (b) { praSet[b] = true; });
+      d.pembayaran.forEach(function (p) {
+        if (p.kkId !== kk.id || p.jenis !== 'iuran') return;
+        var jmlPra = (p.alokasi || []).filter(function (a) { return praSet[a.bulan]; }).reduce(function (s, a) { return s + (Number(a.jumlah) || 0); }, 0);
+        if (jmlPra <= 0) return;
+        p.alokasi = (p.alokasi || []).filter(function (a) { return !praSet[a.bulan]; });
+        p.alokasiHutangLama = (Number(p.alokasiHutangLama) || 0) + jmlPra;
+      });
+      kk.hutangAwalNominal = Math.max(Math.floor(Number(kk.hutangAwalNominal) || 0), 0) + nominalTotal;
+      if (!kk.hutangAwalKet) kk.hutangAwalKet = 'Tunggakan awal (migrasi dari isian bulan)';
+      d.logMigrasi.push('Migrasi v8: tunggakan awal ' + kk.id + ' (' + pra.length + ' bulan pra-dasar ' + pra[0] + ' s.d. ' + pra[pra.length - 1] + ') dikonversi menjadi hutang lama Rp' + nominalTotal + '; alokasi pra-dasar dipindah ke alokasiHutangLama, jumlah/tanggal pembayaran dan saldo kas tidak diubah.');
+    });
+    d.kk.forEach(function (kk) {
+      if (kk.hutangAwalNominal == null || !isFinite(Number(kk.hutangAwalNominal))) kk.hutangAwalNominal = 0;
+      else kk.hutangAwalNominal = Math.max(Math.floor(Number(kk.hutangAwalNominal) || 0), 0);
+      if (typeof kk.hutangAwalKet !== 'string') kk.hutangAwalKet = '';
+    });
+    d.pembayaran.forEach(function (p) {
+      if (p.alokasiHutangLama == null || !isFinite(Number(p.alokasiHutangLama))) p.alokasiHutangLama = 0;
+    });
+    d.versiKeuangan = 8;
     return d;
   }
   /* === LOGIKA-MURNI-KEUANGAN-V7-AKHIR === */
@@ -1464,7 +1574,9 @@
       '<div class="grid grid-2" style="align-items:start">' +
       '<section class="kartu"><h2>Kas 6 bulan terakhir <a class="btn btn-garis btn-kecil" href="#/panel/kas">Detail</a></h2>' + grafikKas(6, 'rt') + '</section>' +
       '<section class="kartu"><h2>Perlu diingatkan <span class="lencana bahaya">' + nunggak.length + ' KK</span></h2>' + (nunggak.length ? '<ul class="daftar stagger">' + nunggak.slice(0, 5).map(function (x) {
-        return '<li><span class="avatar aksen">' + e(inisial(x.k.kepala)) + '</span><div class="utama-baris"><b>' + e(x.k.kepala) + '</b><small>' + x.t.length + ' bulan · sisa ' + rp(x.sisa) + '</small></div><a class="btn btn-wa btn-kecil" target="_blank" rel="noopener" href="' + linkPengingat(x.k) + '" aria-label="Kirim pengingat WA ke ' + e(x.k.kepala) + '">' + ik('wa') + 'Ingatkan</a></li>';
+        var adaHutang = hutangLamaKK(x.k).sisa > 0;
+        var teksSisa = adaHutang ? (x.t.length > 0 ? 'hutang lama + ' + x.t.length + ' bulan' : 'hutang lama') + ' · sisa ' + rp(x.sisa) : x.t.length + ' bulan · sisa ' + rp(x.sisa);
+        return '<li><span class="avatar aksen">' + e(inisial(x.k.kepala)) + '</span><div class="utama-baris"><b>' + e(x.k.kepala) + '</b><small>' + teksSisa + '</small></div><a class="btn btn-wa btn-kecil" target="_blank" rel="noopener" href="' + linkPengingat(x.k) + '" aria-label="Kirim pengingat WA ke ' + e(x.k.kepala) + '">' + ik('wa') + 'Ingatkan</a></li>';
       }).join('') + '</ul>' : kosong('Semua KK lunas. Mantap!', 'cek')) + '</section>' +
       '<section class="kartu"><h2>Agenda terdekat <a class="btn btn-garis btn-kecil" href="#/panel/info">Kelola</a></h2>' + (ag.length ? '<ul class="daftar stagger">' + ag.map(function (i) { var d = new Date(i.tgl + 'T00:00'); return '<li><div class="tgl-blok" aria-hidden="true"><b>' + d.getDate() + '</b><small>' + BULAN[d.getMonth()].slice(0, 3) + '</small></div><div class="utama-baris"><b>' + e(i.judul) + '</b><small>' + HARI[d.getDay()] + (i.jam ? ', ' + e(i.jam) : '') + (i.tempat ? ' · ' + e(i.tempat) : '') + '</small></div></li>'; }).join('') + '</ul>' : kosong('Belum ada agenda.', 'kalender')) + '</section>' +
       '<section class="kartu"><h2>Aksi cepat</h2><div class="grid" style="grid-template-columns:1fr 1fr;gap:10px">' +
@@ -1537,8 +1649,8 @@
     $('#daftarWarga').innerHTML = hasil.length ? '<div class="kk-grid stagger">' + hasil.map(function (k) {
       /* T7.3 RT-10: lencana menampilkan sisa Rp nyata (sisaKK), bukan
          jumlah bulan x nominal sekarang. Lebih bayar tampil sebagai kredit. */
-      var t = tunggakan(k).length, sisa = sisaKK(k);
-      var lencanaIuran = sisa > 0 ? '<span class="lencana bahaya">Nunggak ' + t + ' bln · ' + rp(sisa) + '</span>' : sisa < 0 ? '<span class="lencana netral">Lebih bayar ' + rp(-sisa) + '</span>' : '';
+      var t = tunggakan(k).length, sisa = sisaKK(k), hlSisa = hutangLamaKK(k).sisa;
+      var lencanaIuran = sisa > 0 ? '<span class="lencana bahaya">' + (hlSisa > 0 ? (t > 0 ? 'Nunggak ' + t + ' bln + hutang lama' : 'Hutang lama') : 'Nunggak ' + t + ' bln') + ' · ' + rp(sisa) + '</span>' : sisa < 0 ? '<span class="lencana netral">Lebih bayar ' + rp(-sisa) + '</span>' : '';
       return '<button class="kartu kk-kartu" data-kk="' + k.id + '" aria-label="Detail KK ' + e(k.kepala) + '"><div class="atas-kk"><span class="avatar' + (k.status === 'kontrak' ? ' aksen' : '') + '">' + e(inisial(k.kepala)) + '</span><div class="utama-baris" style="min-width:0;flex:1"><b style="display:block">' + e(k.kepala) + '</b><small class="mono" style="color:var(--redup)">KK ' + e(k.noKK) + '</small></div></div>' +
         '<div class="meta"><span class="lencana ' + (k.status === 'kontrak' ? 'aksen' : '') + '">' + (k.status === 'kontrak' ? 'Kontrak' : 'Tetap') + '</span><span class="lencana netral">' + k.anggota.length + ' jiwa</span>' + lencanaIuran + '</div><div class="meta">' + ik('lokasi').replace('<svg', '<svg width="14" height="14" style="fill:none;stroke:currentColor;stroke-width:2"') + e(k.alamat) + '</div></button>';
     }).join('') + '</div>' : kosong(q ? 'Tidak ada warga yang cocok dengan "' + e(saringWarga.q) + '".' : 'Belum ada data KK. Klik "Tambah KK" untuk mulai.', 'warga');
@@ -1560,6 +1672,7 @@
     var riwayat = pembayaranAktifV7(k.id, 'iuran').slice().sort(function (a, b) { return String(b.tgl).localeCompare(String(a.tgl)); });
     var rincianAlokasi = function (p) {
       var bagian = (p.alokasi || []).map(function (a) { return namaBulan(a.bulan, true) + ' ' + rp(a.jumlah); });
+      if ((Number(p.alokasiHutangLama) || 0) > 0) bagian.unshift('Hutang lama ' + rp(p.alokasiHutangLama));
       if ((Number(p.kredit) || 0) > 0) bagian.push('kredit ' + rp(p.kredit));
       return bagian.join(' · ');
     };
@@ -1569,11 +1682,16 @@
           '<small style="color:var(--redup)">Alokasi: ' + e(rincianAlokasi(p)) + (p.ket ? ' · ' + e(p.ket) : '') + '</small></li>';
       }).join('') + '</ul>'
       : '<p style="color:var(--redup);font-size:14px;margin:0">Belum ada pembayaran tercatat untuk KK ini.</p>');
-    var lencanaIuran = sisa > 0
-      ? '<span class="lencana bahaya">Tunggakan ' + t.length + ' bln · sisa ' + rp(sisa) + '</span>'
+    var hlKK = hitungTagihanV7(k).hutangLama;
+    var lencanaKK = sisa > 0
+      ? '<span class="lencana bahaya">' + (hlKK.sisa > 0 ? (t.length > 0 ? 'Tunggakan ' + t.length + ' bln + hutang lama' : 'Hutang lama') : 'Tunggakan ' + t.length + ' bln') + ' · sisa ' + rp(sisa) + '</span>'
       : sisa < 0 ? '<span class="lencana netral">Lebih bayar ' + rp(-sisa) + '</span>' : '<span class="lencana">Iuran lancar</span>';
+    var infoHutangLama = hlKK.status !== 'tidakada'
+      ? '<p style="font-size:14px;margin:0 0 14px">Hutang lama' + (hlKK.ket ? ' — ' + e(hlKK.ket) : '') + ' · nominal <b>' + rp(hlKK.nominal) + '</b> · sudah dibayar <b>' + rp(hlKK.terbayar) + '</b> · sisa <b>' + rp(hlKK.sisa) + '</b> ' + lencanaIuran(hlKK) + '</p>'
+      : '';
     modal('<div class="modal-kepala"><div><h2 id="modalJudul">' + e(k.kepala) + '</h2><p style="margin:4px 0 0;color:var(--redup)"><span class="mono">KK ' + e(k.noKK) + '</span> · ' + e(k.alamat) + '</p></div><button class="ikon-btn" data-tutup aria-label="Tutup">' + ik('tutup') + '</button></div>' +
-      '<div class="baris-aksi" style="margin-bottom:14px"><span class="lencana ' + (k.status === 'kontrak' ? 'aksen' : '') + '">' + (k.status === 'kontrak' ? 'Kontrak' : 'Tetap') + '</span><span class="lencana netral">' + k.anggota.length + ' jiwa</span>' + lencanaIuran + '</div>' +
+      '<div class="baris-aksi" style="margin-bottom:14px"><span class="lencana ' + (k.status === 'kontrak' ? 'aksen' : '') + '">' + (k.status === 'kontrak' ? 'Kontrak' : 'Tetap') + '</span><span class="lencana netral">' + k.anggota.length + ' jiwa</span>' + lencanaKK + '</div>' +
+      infoHutangLama +
       '<div class="tabel-wadah"><table><thead><tr><th>Nama</th><th>Hubungan</th><th>NIK</th><th>L/P</th><th class="angka">Umur</th><th>Pekerjaan</th></tr></thead><tbody>' + k.anggota.map(function (a) { return '<tr><td><b>' + e(a.nama) + '</b></td><td>' + e(a.hubungan) + '</td><td class="mono">' + e(a.nik) + '</td><td>' + e(a.jk) + '</td><td class="angka">' + umur(a.tglLahir) + '</td><td>' + e(a.pekerjaan) + '</td></tr>'; }).join('') + '</tbody></table></div>' +
       riwayatHtml +
       '<div class="modal-kaki"><button class="btn btn-hapus kiri" data-hapus>Hapus KK</button>' + (k.wa ? '<a class="btn btn-wa" target="_blank" rel="noopener" href="' + (sisa > 0 ? linkPengingat(k) : waLink(k.wa, 'Halo ' + hormat(k.anggota[0]) + ', ')) + '">' + ik('wa') + (sisa > 0 ? 'Ingatkan iuran' : 'Chat') + '</a>' : '') + '<button class="btn" data-ubah>' + ik('sunting') + 'Ubah</button></div>', function (m) {
@@ -1633,13 +1751,15 @@
       bid('fAlamat', 'Alamat / blok', '<input id="fAlamat" name="alamat" required value="' + e(k.alamat) + '" placeholder="Blok A No. 1">') +
       bid('fStatus', 'Status tinggal', '<select id="fStatus" name="status"><option value="tetap"' + (k.status === 'tetap' ? ' selected' : '') + '>Tetap</option><option value="kontrak"' + (k.status === 'kontrak' ? ' selected' : '') + '>Kontrak / kos</option></select>') +
       bid('fWA', 'No. WhatsApp', '<input id="fWA" name="wa" inputmode="tel" value="' + e(k.wa) + '" placeholder="0812…">') + '</div>' +
-      /* T7.3 RT-11: tunggakan awal per KK (model T7.2 bulanMulaiKK).
-         Kosong = perilaku lama (ditagih sejak bulan KK dibuat / bulan
-         mulai wilayah). Isi salah satu saja: bulan mulai ditagih, atau
-         jumlah bulan nunggak awal sebelum KK dibuat. */
-      '<h3 style="font-size:15px;margin:6px 0 10px">Tunggakan awal iuran (boleh kosong)</h3><div class="form-grid">' +
-      bid('fBulanMulai', 'Bulan mulai ditagih', '<input id="fBulanMulai" name="bulanMulai" type="month" value="' + e(k.bulanMulai || '') + '">', 'Boleh lebih awal dari tanggal KK dibuat bila sudah nunggak sebelum web dipakai.') +
-      bid('fNunggakAwal', 'Jumlah bulan nunggak awal', '<input id="fNunggakAwal" name="bulanNunggakAwal" type="number" min="0" step="1" inputmode="numeric" value="' + e(typeof k.bulanNunggakAwal === 'number' ? k.bulanNunggakAwal : '') + '" placeholder="0">', 'Alternatif bulan mulai: contoh 3 = nunggak 3 bulan sebelum KK dibuat.') + '</div>' +
+      /* T8.2 RT-11 (Pilihan B): hutang lama per KK = 1 nominal rupiah +
+         keterangan dari buku manual (model T8.1 hutangLamaKK). Kosong
+         atau 0 = tidak ada hutang lama. Field lama bulanMulai /
+         bulanNunggakAwal tidak lagi ditulis dari formulir ini; field
+         lama yang sudah ada di KK dibiarkan (migrasi yang mengurus). */
+      '<h3 style="font-size:15px;margin:6px 0 10px">Hutang lama iuran (boleh kosong)</h3>' +
+      '<p style="color:var(--redup);font-size:13px;margin:0 0 10px">Isi total hutang lama dari buku manual. Rincian per bulan tidak perlu diisi di sini.</p><div class="form-grid">' +
+      bid('fHutangNominal', 'Nominal hutang lama (Rp)', '<input id="fHutangNominal" name="hutangAwalNominal" inputmode="numeric" value="' + e(Number(k.hutangAwalNominal) > 0 ? k.hutangAwalNominal : '') + '" placeholder="0">', 'Total hutang sebelum web dipakai, dari buku manual.') +
+      bid('fHutangKet', 'Keterangan hutang lama', '<input id="fHutangKet" name="hutangAwalKet" value="' + e(k.hutangAwalKet || '') + '" placeholder="tunggakan iuran selama 1 tahun">', 'Wajib bila nominal diisi.') + '</div>' +
       '<h3 style="font-size:15px;margin:6px 0 10px">Anggota keluarga</h3><div id="wadahAnggota">' + ang.map(barisAnggota).join('') + '</div>' +
       '<button type="button" class="btn btn-garis btn-kecil" id="tambahAnggota">' + ik('tambah') + 'Tambah anggota</button>' +
       '<p id="galatKK" role="alert" style="color:var(--bahaya);font-weight:600;margin:12px 0 0"></p>' +
@@ -1651,20 +1771,23 @@
         ev.preventDefault();
         var f = ev.target, galat = '';
         var anggota = $$('[data-anggota]', f).map(function (b) { var o = {}; $$('input,select', b).forEach(function (x) { o[x.name] = x.value.trim(); }); return o; }).filter(function (a) { return a.nama; });
-        var bulanMulaiIsi = f.bulanMulai.value.trim(), nunggakIsi = f.bulanNunggakAwal.value.trim();
+        var hutangIsi = f.hutangAwalNominal.value.trim(), hutangKetIsi = f.hutangAwalKet.value.trim();
+        var hutangAngka = hutangIsi.replace(/[.\s]/g, '');
         if (!f.alamat.value.trim()) galat = 'Alamat wajib diisi.';
         else if (!anggota.length) galat = 'Isi minimal nama kepala keluarga.';
         else if (f.noKK.value && !/^\d{16}$/.test(f.noKK.value)) galat = 'No. KK harus 16 angka.';
         else if (anggota.some(function (a) { return a.nik && !/^\d{16}$/.test(a.nik); })) galat = 'NIK harus 16 angka (atau kosongkan dulu).';
-        else if (bulanMulaiIsi && !/^\d{4}-(0[1-9]|1[0-2])$/.test(bulanMulaiIsi)) galat = 'Bulan mulai ditagih tidak valid.';
-        else if (nunggakIsi && !/^\d+$/.test(nunggakIsi)) galat = 'Jumlah bulan nunggak awal harus angka 0 atau lebih.';
+        else if (hutangIsi && !/^\d+$/.test(hutangAngka)) galat = 'Nominal hutang lama harus angka 0 atau lebih.';
+        else if (hutangAngka && Number(hutangAngka) > 0 && !hutangKetIsi) galat = 'Keterangan hutang lama wajib diisi bila nominal diisi.';
         $('#galatKK', f).textContent = galat;
         if (galat) { var p = $('#galatKK', f); p.classList.remove('cap'); void p.offsetWidth; p.classList.add('cap'); return; }
         var data = { noKK: f.noKK.value.trim(), alamat: f.alamat.value.trim(), status: f.status.value, wa: f.wa.value.trim(), anggota: anggota, kepala: anggota[0].nama };
         if (baru) { data.id = idBaru('kk'); data.dibuat = hariIni(); D.kk.push(data); } else Object.assign(k, data);
         var kkSimpan = baru ? data : k;
-        if (bulanMulaiIsi) kkSimpan.bulanMulai = bulanMulaiIsi; else delete kkSimpan.bulanMulai;
-        if (nunggakIsi && Number(nunggakIsi) > 0) kkSimpan.bulanNunggakAwal = Number(nunggakIsi); else delete kkSimpan.bulanNunggakAwal;
+        /* T8.2: nominal 0/kosong = kedua field dihapus (konsisten
+           dengan model T8.1: tanpa nominal > 0 status 'tidakada'). */
+        if (hutangAngka && Number(hutangAngka) > 0) { kkSimpan.hutangAwalNominal = Number(hutangAngka); kkSimpan.hutangAwalKet = hutangKetIsi; }
+        else { delete kkSimpan.hutangAwalNominal; delete kkSimpan.hutangAwalKet; }
         catatLog(baru ? 'tambah_kk' : 'ubah_kk', (baru ? 'Tambah KK: ' : 'Ubah KK: ') + data.kepala + ' (' + data.alamat + ')');
         simpan(); tutupModal(); render(); toast(baru ? 'KK ' + data.kepala + ' ditambahkan' : 'Perubahan disimpan');
       });
@@ -1728,9 +1851,65 @@
           (!l && k.wa ? '<a class="btn btn-wa btn-kecil btn-ikon" target="_blank" rel="noopener" href="' + linkPengingat(k) + '" aria-label="Kirim pengingat WA ke ' + e(k.kepala) + '" title="Kirim pengingat WA">' + ik('wa') + '</a>' : '') +
           (l
             ? '<button class="btn btn-garis btn-kecil tombol-lunas" data-batal-lunas="' + k.id + '" aria-pressed="true" aria-label="Batalkan lunas ' + e(k.kepala) + ' ' + namaBulan(b) + '">' + ik('cek') + 'Lunas · Batalkan</button>'
-            : '<button class="btn btn-garis btn-kecil tombol-lunas" data-lunas="' + k.id + '" aria-pressed="false" aria-label="Catat lunas ' + e(k.kepala) + ' ' + namaBulan(b) + ' sebesar ' + rp(r.sisa) + '">Lunas ' + rp(r.sisa) + '</button>') + '</li>';
+            : '<button class="btn btn-garis btn-kecil" data-bayar-sebagian="' + k.id + '" aria-label="Bayar sebagian ' + e(k.kepala) + ' ' + namaBulan(b) + '">Bayar sebagian</button>' +
+              '<button class="btn btn-garis btn-kecil tombol-lunas" data-lunas="' + k.id + '" aria-pressed="false" aria-label="Catat lunas ' + e(k.kepala) + ' ' + namaBulan(b) + ' sebesar ' + rp(r.sisa) + '">Lunas ' + rp(r.sisa) + '</button>') + '</li>';
       }).join('') + '</ul>' : kosong(saringIuran.q ? 'Tidak ada KK yang cocok dengan "' + e(saringIuran.q) + '".' : iuranSaring === 'belum' ? 'Tidak ada KK berstatus Belum bulan ini.' : iuranSaring === 'sebagian' ? 'Tidak ada KK berstatus Sebagian bulan ini.' : iuranSaring === 'lunas' ? 'Belum ada KK lunas bulan ini.' : 'Tidak ada KK yang ditagih bulan ini.', 'cek')) + '</div>';
     stagger(w);
+  }
+  /* T8.3 (PRD 6B RT-2 + 7A): bayar sebagian khusus bulan pilihan di
+     tab Per bulan. Memakai jalur bulan tujuan buatPembayaranIuran —
+     hanya bulan yang dipilih yang berkurang, hutang lama dan bulan
+     lain tidak disentuh; kelebihan di atas sisa bulan itu jadi kredit.
+     Pratinjau dihitung ulang tiap jumlah/tanggal berubah; tombol
+     simpan mati sampai jumlah dan tanggal valid. */
+  function modalBayarSebagian(kk, bulan) {
+    var barisAwal = barisBulanKK(kk, bulan);
+    if (!barisAwal || barisAwal.sisa <= 0) return;
+    var html = '<div class="modal-kepala"><div><h2 id="modalJudul">Bayar sebagian — ' + e(kk.kepala) + ' · ' + namaBulan(bulan) + '</h2></div><button class="ikon-btn" data-tutup aria-label="Tutup">' + ik('tutup') + '</button></div>' +
+      '<div class="form-grid">' +
+      bid('bsJumlah', 'Jumlah uang diterima (Rp)', '<input id="bsJumlah" inputmode="numeric" placeholder="20.000">') +
+      bid('bsTgl', 'Tanggal bayar', '<input id="bsTgl" type="date" value="' + e(hariIni()) + '">', 'Boleh mundur (catat susulan), tidak boleh masa depan') +
+      bid('bsKet', 'Keterangan (boleh kosong)', '<input id="bsKet" placeholder="mis. Bayar tunai ke bendahara">') + '</div>' +
+      '<p id="bsGalat" role="alert" style="color:var(--bahaya);font-weight:700;margin:10px 0 0"></p>' +
+      '<div class="pratinjau-alokasi" id="bsPratinjau"></div>' +
+      '<div class="modal-kaki"><button class="btn btn-garis" data-tutup>Batal</button><button class="btn" id="bsSimpan" disabled>' + ik('cek') + 'Simpan pembayaran</button></div>';
+    modal(html, function (m) {
+      var inJumlah = $('#bsJumlah', m), inTgl = $('#bsTgl', m), inKet = $('#bsKet', m);
+      var galat = $('#bsGalat', m), pratinjau = $('#bsPratinjau', m), simpanBtn = $('#bsSimpan', m);
+      var segarkan = function () {
+        var baris = barisBulanKK(kk, bulan);
+        var sisaSekarang = baris ? baris.sisa : 0;
+        var jumlah = Number(String(inJumlah.value).replace(/\D/g, '')) || 0;
+        var tgl = inTgl.value;
+        var pesanGalat = jumlah <= 0 ? 'Isi jumlah uang diterima lebih dari 0.' : !tglValidV7(tgl) ? 'Tanggal bayar tidak valid.' : tgl > hariIni() ? 'Tanggal bayar tidak boleh di masa depan.' : '';
+        galat.textContent = pesanGalat;
+        simpanBtn.disabled = !!pesanGalat;
+        var keBulan = Math.min(jumlah, sisaSekarang);
+        var sisaSesudah = sisaSekarang - keBulan;
+        var lebih = jumlah - keBulan;
+        pratinjau.innerHTML = '<h3>Pratinjau untuk ' + e(kk.kepala) + ' — ' + namaBulan(bulan) + '</h3>' +
+          '<p>Sisa ' + namaBulan(bulan) + ' sekarang: <b>' + rp(sisaSekarang) + '</b>.</p>' +
+          (jumlah > 0
+            ? '<p>Dari bayaran ini <b>' + rp(keBulan) + '</b> masuk ke ' + namaBulan(bulan) + '. Sisa ' + namaBulan(bulan) + ' sesudah bayar: <b>' + rp(sisaSesudah) + '</b>.</p>' +
+              (lebih > 0 ? '<p>Kelebihan <b>' + rp(lebih) + '</b> menjadi kredit untuk bulan berikutnya.</p>' : '')
+            : '<p>Isi jumlah uang diterima untuk melihat pratinjau.</p>') +
+          '<p>Pembayaran ini hanya untuk ' + namaBulan(bulan) + '. Hutang lama dan bulan lain tidak berubah.</p>';
+      };
+      m.addEventListener('input', segarkan);
+      m.addEventListener('change', segarkan);
+      segarkan();
+      simpanBtn.addEventListener('click', function () {
+        var jumlah = Number(String(inJumlah.value).replace(/\D/g, '')) || 0;
+        var hasil = buatPembayaranIuran(kk.id, jumlah, inTgl.value, inKet.value.trim(), bulan);
+        if (!hasil.ok) { galat.textContent = hasil.pesan || 'Gagal menyimpan pembayaran'; toast(hasil.pesan || 'Gagal menyimpan pembayaran', 'bahaya'); return; }
+        var barisSesudah = barisBulanKK(kk, bulan);
+        var sisaSesudah = barisSesudah ? barisSesudah.sisa : 0;
+        catatLog('tambah_iuran', 'Bayar sebagian ' + namaBulan(bulan) + ' ' + rp(jumlah) + ' ' + inTgl.value + ' — ' + kk.kepala + ' (sisa bulan sesudah ' + rp(sisaSesudah) + ')');
+        tutupModal();
+        gambarIuran();
+        toast('Pembayaran sebagian ' + kk.kepala + ' ' + namaBulan(bulan) + ' ' + rp(jumlah) + ' tersimpan · sisa bulan ' + rp(sisaSesudah));
+      });
+    });
   }
   /* RT-3 Bayar dinamis (layar emas): rincian tagihan + pratinjau alokasi
      wajib sebelum simpan. Rincian dan pratinjau berupa daftar bertumpuk
@@ -1740,17 +1919,30 @@
     return '<div class="baris-tagihan"><span class="bt-bulan">' + namaBulan(r.bulan) + '</span><span class="bt-angka">' + (dariBayaran != null ? rp(dariBayaran) : (r.sisa > 0 ? rp(r.sisa) : '—')) + '</span>' +
       '<span class="bt-rinci"><span>Tagihan <b>' + rp(r.nominal) + '</b></span><span>Sudah dibayar <b>' + rp(r.terbayar) + '</b></span>' + lencanaIuran(r) + '</span></div>';
   }
+  /* T8.2: baris hutang lama (paling atas rincian/pratinjau bayar
+     dinamis). Pola sama dengan htmlBarisTagihan; lencana status
+     berteks dari lencanaIuran (status hutang lama: lunas/sebagian/
+     belum). dariBayaran != null = mode pratinjau. */
+  function htmlBarisHutangLama(h, ket, dariBayaran) {
+    var rinci = dariBayaran != null
+      ? '<span>Dari bayaran ini <b>' + rp(dariBayaran) + '</b></span>' + lencanaIuran(h)
+      : '<span>Tagihan <b>' + rp(h.nominal) + '</b></span><span>Sudah dibayar <b>' + rp(h.terbayar) + '</b></span>' + lencanaIuran(h);
+    if (ket) rinci += '<span>' + e(ket) + '</span>';
+    return '<div class="baris-tagihan"><span class="bt-bulan">Hutang lama</span><span class="bt-angka">' + (dariBayaran != null ? rp(dariBayaran) : (h.sisa > 0 ? rp(h.sisa) : '—')) + '</span>' +
+      '<span class="bt-rinci">' + rinci + '</span></div>';
+  }
   function htmlPratinjauDinamis(kk, jumlah, tgl, hasil) {
     var allocPerBulan = {};
     hasil.alokasi.forEach(function (a) { allocPerBulan[a.bulan] = a.jumlah; });
     var pertamaDialokasi = hasil.alokasi.length ? hasil.alokasi[0].bulan : '';
-    var baris = hasil.sesudah.map(function (r) {
+    var adaHutang = hasil.hutangLamaSesudah && hasil.hutangLamaSesudah.status !== 'tidakada';
+    var baris = (adaHutang ? htmlBarisHutangLama(hasil.hutangLamaSesudah, kk.hutangAwalKet || '', hasil.alokasiHutangLama || 0) : '') + hasil.sesudah.map(function (r) {
       var dari = allocPerBulan[r.bulan] || 0;
       return '<div class="baris-tagihan"><span class="bt-bulan">' + namaBulan(r.bulan) + (r.bulan === pertamaDialokasi ? ' (tertua)' : '') + '</span><span class="bt-angka">' + rp(dari) + '</span>' +
         '<span class="bt-rinci"><span>Dari bayaran ini <b>' + rp(dari) + '</b></span>' + lencanaIuran(r) + '</span></div>';
     }).join('');
     return '<div class="pratinjau-alokasi"><h3>Pratinjau alokasi untuk ' + e(kk.kepala) + ' — periksa dulu sebelum simpan</h3>' +
-      '<p>Uang <b>' + rp(jumlah) + '</b> dipakai ke bulan tertua dulu. Tanggal bayar: <b>' + tglPanjang(tgl) + '</b>.</p>' + baris +
+      '<p>Uang <b>' + rp(jumlah) + '</b> ' + (adaHutang ? 'dipakai ke hutang lama dulu, baru ke bulan tertua.' : 'dipakai ke bulan tertua dulu.') + ' Tanggal bayar: <b>' + tglPanjang(tgl) + '</b>.</p>' + baris +
       '<p style="margin-top:10px">Sisa sesudah bayar: <b>' + rp(hasil.sisaSesudah) + '</b>.' +
       (hasil.lebihBayar > 0 ? ' Kelebihan <b>' + rp(hasil.lebihBayar) + '</b> menjadi kredit untuk bulan berikutnya.' : '') +
       ' Kas RT hanya bertambah <b>' + rp(jumlah) + '</b> (uang yang benar-benar diterima), tercatat 1 baris masuk tanggal ' + tglPanjang(tgl) + '.</p></div>';
@@ -1760,12 +1952,17 @@
     var urutKK = D.kk.slice().sort(function (a, c) { return a.alamat.localeCompare(c.alamat, 'id', { numeric: true }); });
     var rincian = '';
     if (kk) {
-      var rows = tagihanKK(kk), sisa = sisaKK(kk);
+      var hitung = hitungTagihanV7(kk), rows = hitung.baris, hl = hitung.hutangLama, sisa = sisaKK(kk);
+      var nBulanSisa = rows.filter(function (r) { return r.sisa > 0; }).length;
+      var rincianSisa = [];
+      if (hl.sisa > 0) rincianSisa.push('hutang lama');
+      if (nBulanSisa > 0) rincianSisa.push(nBulanSisa + ' bulan');
       var totalSisaTeks = sisa > 0
-        ? 'Total sisa tunggakan <b>' + rp(sisa) + '</b> (' + rows.filter(function (r) { return r.sisa > 0; }).length + ' bulan)'
+        ? 'Total sisa tunggakan <b>' + rp(sisa) + '</b>' + (rincianSisa.length ? ' (' + rincianSisa.join(' + ') + ')' : '')
         : sisa < 0 ? 'Lebih bayar (kredit) <b>' + rp(-sisa) + '</b> untuk bulan berikutnya' : 'Tidak ada tunggakan';
+      var barisHtml = (hl.status !== 'tidakada' ? htmlBarisHutangLama(hl, hl.ket) : '') + rows.map(function (r) { return htmlBarisTagihan(r); }).join('');
       rincian = '<h3 style="font-size:15px;margin:14px 0 4px">Rincian tagihan ' + e(kk.kepala) + '</h3><p style="color:var(--redup);font-size:14px;margin:0 0 6px">' + totalSisaTeks + '</p>' +
-        (rows.length ? rows.map(function (r) { return htmlBarisTagihan(r); }).join('') : '<p style="color:var(--redup)">KK ini belum punya bulan tagihan.</p>');
+        (barisHtml || '<p style="color:var(--redup)">KK ini belum punya bulan tagihan.</p>');
     } else {
       rincian = '<p style="color:var(--redup);font-size:14px;margin:14px 0 0">Pilih keluarga dulu untuk melihat rincian tagihannya.</p>';
     }
@@ -1773,7 +1970,7 @@
     if (kk && dinamisPratinjau && dinamisPratinjau.kkId === kk.id) {
       pratinjau = htmlPratinjauDinamis(kk, dinamisPratinjau.jumlah, dinamisPratinjau.tgl, alokasiPembayaran(kk, dinamisPratinjau.jumlah, bulanKey()));
     }
-    w.innerHTML = '<div class="kartu"><p style="color:var(--redup);font-size:14px;margin:0 0 14px">Untuk warga menunggak, cicil, atau bayar sebagian. Uang dipakai ke bulan tertua dulu. Pratinjau alokasi wajib diperiksa sebelum simpan.</p>' +
+    w.innerHTML = '<div class="kartu"><p style="color:var(--redup);font-size:14px;margin:0 0 14px">Untuk warga menunggak, cicil, atau bayar sebagian. Uang dipakai ke hutang lama dulu (bila ada), lalu ke bulan tertua. Pratinjau alokasi wajib diperiksa sebelum simpan.</p>' +
       '<div class="form-grid">' +
       bid('dinamisKK', 'Keluarga', '<select id="dinamisKK"><option value="">— Pilih keluarga —</option>' + urutKK.map(function (k) { return '<option value="' + e(k.id) + '"' + (k.id === dinamisKK ? ' selected' : '') + '>' + e(k.kepala) + ' — ' + e(k.alamat) + '</option>'; }).join('') + '</select>') +
       bid('dinamisTgl', 'Tanggal bayar', '<input id="dinamisTgl" type="date" value="' + e(dinamisTgl) + '">', '<span id="dinamisTglTampil">' + tglPanjang(dinamisTgl) + '</span> · boleh mundur (catat susulan), tidak boleh masa depan') +
@@ -1826,10 +2023,16 @@
       if (ev.target.id === 'dinamisKet') { dinamisKet = ev.target.value; batalkanPratinjau(); }
     });
     isi.addEventListener('click', function (ev) {
-      var g = ev.target.closest('[data-geser]'), s = ev.target.closest('[data-saring]'), l = ev.target.closest('[data-lunas]'), bl = ev.target.closest('[data-batal-lunas]');
+      var g = ev.target.closest('[data-geser]'), s = ev.target.closest('[data-saring]'), l = ev.target.closest('[data-lunas]'), bl = ev.target.closest('[data-batal-lunas]'), bs = ev.target.closest('[data-bayar-sebagian]');
       if (g) { iuranBulan = geserBulan(iuranBulan, +g.dataset.geser); gambarIuran(); }
       if (s) { iuranSaring = s.dataset.saring; gambarIuran(); }
       if (ev.target.closest('#salinRekapWA')) salinBelumBayar();
+      if (bs) {
+        /* T8.3: bayar sebagian bulan pilihan — modal pratinjau bulan
+           itu saja (modalBayarSebagian), jalur bulan tujuan. */
+        var kBS = cariKK(bs.dataset.bayarSebagian);
+        if (kBS) modalBayarSebagian(kBS, iuranBulan);
+      }
       if (l) {
         /* RT-2: tombol Lunas membuat 1 pembayaran sebesar sisa bulan itu
            (bulanTujuan), tanggal hari ini. */
@@ -1889,8 +2092,11 @@
     /* Teks WA dari sisa nyata per bulan (tagihanKK/sisaKK), bukan
        bulan x nominal sekarang. */
     var rows = tagihanKK(k).filter(function (r) { return r.sisa > 0; });
+    var hl = hitungTagihanV7(k).hutangLama;
+    var barisTeks = rows.map(function (r) { return '• ' + namaBulan(r.bulan) + ' — sisa ' + rp(r.sisa) + (r.status === 'sebagian' ? ' (sebagian, sudah dibayar ' + rp(r.terbayar) + ')' : ''); });
+    if (hl.sisa > 0) barisTeks.unshift('• Hutang lama — ' + (hl.ket || 'hutang sebelum web dipakai') + ' — sisa ' + rp(hl.sisa) + (hl.terbayar > 0 ? ' (sebagian, sudah dibayar ' + rp(hl.terbayar) + ')' : ''));
     var kep = k.anggota[0] || { nama: k.kepala };
-    return 'Assalamualaikum ' + hormat(kep) + ' 🙏\n\nIzin mengingatkan iuran warga *' + namaRT() + '*:\n' + rows.map(function (r) { return '• ' + namaBulan(r.bulan) + ' — sisa ' + rp(r.sisa) + (r.status === 'sebagian' ? ' (sebagian, sudah dibayar ' + rp(r.terbayar) + ')' : ''); }).join('\n') +
+    return 'Assalamualaikum ' + hormat(kep) + ' 🙏\n\nIzin mengingatkan iuran warga *' + namaRT() + '*:\n' + barisTeks.join('\n') +
       '\n\n*Total sisa: ' + rp(Math.max(sisaKK(k), 0)) + '*\n\nPembayaran: ' + D.pengaturan.caraBayar + '\n\nAbaikan pesan ini bila sudah membayar. Terima kasih atas partisipasinya.\n— Bendahara ' + namaRT();
   }
   function linkPengingat(k) { return waLink(k.wa, teksPengingat(k)); }
@@ -1911,11 +2117,11 @@
   function gambarTunggakan() {
     var w = $('#isiTunggakan'); if (!w) return;
     var daftar = saringDaftarIuran(D.kk, saringTunggakan.q).map(function (k) {
-      var rows = tagihanKK(k);
+      var hitung = hitungTagihanV7(k), rows = hitung.baris, hl = hitung.hutangLama;
       return {
-        k: k, rows: rows, sisa: Math.max(sisaKK(k), 0),
-        tagihan: rows.reduce(function (s, r) { return s + r.nominal; }, 0),
-        terbayar: rows.reduce(function (s, r) { return s + r.terbayar; }, 0)
+        k: k, rows: rows, hl: hl, sisa: Math.max(sisaKK(k), 0),
+        tagihan: rows.reduce(function (s, r) { return s + r.nominal; }, 0) + hl.nominal,
+        terbayar: rows.reduce(function (s, r) { return s + r.terbayar; }, 0) + hl.terbayar
       };
     }).filter(function (x) { return x.sisa > 0; }).sort(function (a, c) { return c.sisa - a.sisa; });
     if (!daftar.length) {
@@ -1925,7 +2131,10 @@
     w.innerHTML = '<div class="tabel-wadah"><table><thead><tr><th>Keluarga</th><th>Bulan tertunggak</th><th class="angka">Tagihan</th><th class="angka">Sudah dibayar</th><th class="angka">Sisa</th><th>Aksi</th></tr></thead><tbody>' +
       daftar.map(function (x) {
         var tertunggak = x.rows.filter(function (r) { return r.sisa > 0; });
-        var teksBulan = tertunggak.map(function (r) { return namaBulan(r.bulan, true) + (r.status === 'sebagian' ? ' sebagian' : ''); }).join(', ') + ' (' + tertunggak.length + ' bulan)';
+        var bagianBulan = [];
+        if (x.hl.sisa > 0) bagianBulan.push('Hutang lama' + (x.hl.ket ? ': ' + x.hl.ket : '') + ' (sisa ' + rp(x.hl.sisa) + ')');
+        if (tertunggak.length) bagianBulan.push(tertunggak.map(function (r) { return namaBulan(r.bulan, true) + (r.status === 'sebagian' ? ' sebagian' : ''); }).join(', ') + ' (' + tertunggak.length + ' bulan)');
+        var teksBulan = bagianBulan.join(' · ') || '-';
         return '<tr><td><b>' + e(x.k.kepala) + '</b><br><small style="color:var(--redup)">' + e(x.k.alamat) + '</small></td><td style="white-space:normal;min-width:140px">' + e(teksBulan) + '</td><td class="angka">' + rp(x.tagihan) + '</td><td class="angka">' + rp(x.terbayar) + '</td><td class="angka keluar"><b>' + rp(x.sisa) + '</b></td>' +
           '<td><span class="baris-aksi">' + (x.k.wa ? '<a class="btn btn-wa btn-kecil" target="_blank" rel="noopener" href="' + linkPengingat(x.k) + '" aria-label="Kirim pengingat WA ke ' + e(x.k.kepala) + '">' + ik('wa') + 'Ingatkan WA</a>' : '<span style="color:var(--redup);font-size:13px">WA kosong</span>') + '<button type="button" class="btn btn-garis btn-kecil" data-bayar-dinamis="' + e(x.k.id) + '">Bayar dinamis</button></span></td></tr>';
       }).join('') +
@@ -2626,9 +2835,14 @@
         '<p id="galatKartuAwal" role="alert" style="color:var(--bahaya);font-weight:700;margin:0 0 12px"></p>' +
         '<button class="btn" type="submit" id="simpanKartuAwal">' + ik('cek') + 'Simpan kartu awal</button></form>'
       : '';
-    return kepalaHal('Pengaturan', 'Identitas RT, tampilan, dan data') +
+    /* T8.3 (PRD Bab 5 L2/L3): judul identitas dinamis mengikuti
+       wilayah sesi — "Identitas RW" untuk sesi RW, selain itu
+       "Identitas RT" (judul halaman, judul formulir, toast, dan
+       teks konfirmasi kosongkan data). */
+    var judulIdentitas = jenisAtur === 'rw' ? 'Identitas RW' : 'Identitas RT';
+    return kepalaHal('Pengaturan', judulIdentitas + ', tampilan, dan data') +
       '<div class="grid grid-2" style="align-items:start"><div class="tumpuk">' + kartuAwalHtml +
-      '<form class="kartu" id="fIdentitas"><h2>Identitas RT</h2><div class="form-grid">' +
+      '<form class="kartu" id="fIdentitas"><h2>' + judulIdentitas + '</h2><div class="form-grid">' +
       bid('pRt', 'Nomor RT', '<input id="pRt" name="rt" value="' + e(p.rt) + '" maxlength="3">') + bid('pRw', 'Nomor RW', '<input id="pRw" name="rw" value="' + e(p.rw) + '" maxlength="3">') +
       bid('pKel', 'Kelurahan / desa', '<input id="pKel" name="kelurahan" value="' + e(p.kelurahan) + '">') + bid('pKec', 'Kecamatan', '<input id="pKec" name="kecamatan" value="' + e(p.kecamatan) + '">') +
       bid('pKota', 'Kota / kabupaten', '<input id="pKota" name="kota" value="' + e(p.kota) + '">') + bid('pProv', 'Provinsi', '<input id="pProv" name="provinsi" value="' + e(p.provinsi) + '">') + '</div>' +
@@ -2873,8 +3087,8 @@
         }
       }
       simpan();
-      if (pesanNominal) toast('Identitas disimpan. Nominal tidak diubah: ' + pesanNominal, 'bahaya');
-      else toast('Identitas RT disimpan');
+      if (pesanNominal) toast((sesiRW ? 'Identitas RW' : 'Identitas RT') + ' disimpan. Nominal tidak diubah: ' + pesanNominal, 'bahaya');
+      else toast((sesiRW ? 'Identitas RW' : 'Identitas RT') + ' disimpan');
       render();
     });
     $('#tambahPengurus').addEventListener('click', function () { saringPengaturan.pengurus = ''; var cp = $('#cariPengurusLokal'); if (cp) cp.value = ''; D.pengurus = bacaPengurus(); D.pengurus.push({ jabatan: '', nama: '', wa: '' }); gambarPengurus(); $('#daftarPengurus [data-pengurus]:last-child input').focus(); });
@@ -2906,14 +3120,18 @@
       bacaBerkas(this, function (teks) {
         var d; try { d = JSON.parse(teks); } catch (x) { toast('Berkas JSON tidak valid', 'bahaya'); return; }
         if (!d || !d.pengaturan || !Array.isArray(d.kk)) { toast('Ini bukan cadangan Website RT', 'bahaya'); return; }
-        konfirmasi('Pulihkan cadangan?', 'Data sekarang (' + D.kk.length + ' KK) akan diganti dengan isi cadangan (' + d.kk.length + ' KK).', 'Pulihkan', function () { D = migrasi(d); simpan(); render(); toast('Cadangan dipulihkan'); }, true);
+        konfirmasi('Pulihkan cadangan?', 'Data sekarang (' + D.kk.length + ' KK) akan diganti dengan isi cadangan (' + d.kk.length + ' KK). Perhatian: file format lama bisa menyebabkan uang tercatat dua kali (dobel hitung). Bendahara wajib memeriksa isi file dulu. Cadangan hanya dipulihkan sesudah bendahara setuju.', 'Pulihkan', function () { D = migrasi(d); simpan(); render(); toast('Cadangan dipulihkan'); }, true);
       });
     });
-    $('#impWarga').addEventListener('change', function () { bacaBerkas(this, imporWarga); });
-    $('#impKas').addEventListener('change', function () { bacaBerkas(this, imporKas); });
+    /* T8.3 (PRD 8C): peringatan sebelum impor data lama — file format
+       lama bisa dobel hitung; impor hanya jalan sesudah bendahara
+       setuju di konfirmasi. Logika imporWarga/imporKas tidak diubah. */
+    var PERINGATAN_IMPOR = 'Perhatian: file format lama bisa menyebabkan uang tercatat dua kali (dobel hitung). Bendahara wajib memeriksa isi file dulu. Impor hanya jalan sesudah bendahara setuju.';
+    $('#impWarga').addEventListener('change', function () { bacaBerkas(this, function (teks) { konfirmasi('Impor CSV warga?', PERINGATAN_IMPOR, 'Impor warga', function () { imporWarga(teks); }, true); }); });
+    $('#impKas').addEventListener('change', function () { bacaBerkas(this, function (teks) { konfirmasi('Impor CSV kas?', PERINGATAN_IMPOR, 'Impor kas', function () { imporKas(teks); }, true); }); });
     $('#isiContoh').addEventListener('click', function () { konfirmasi('Muat data contoh?', 'Semua data sekarang diganti data contoh RT 07/RW 13. Unduh cadangan dulu kalau perlu.', 'Muat contoh', function () { D = migrasi(window.buatDataContoh()); simpan(); render(); toast('Data contoh dimuat'); }); });
     $('#kosongkan').addEventListener('click', function () {
-      konfirmasi('Kosongkan semua data?', 'Data warga, iuran, kas, info, dan surat dihapus dari perangkat ini. Identitas RT tetap. Tindakan ini tidak bisa dibatalkan.', 'Kosongkan', function () {
+      konfirmasi('Kosongkan semua data?', 'Data warga, iuran, kas, info, dan surat dihapus dari perangkat ini. ' + (jenisWilayahSesi() === 'rw' ? 'Identitas RW' : 'Identitas RT') + ' tetap. Tindakan ini tidak bisa dibatalkan.', 'Kosongkan', function () {
         D = migrasi({ pengaturan: D.pengaturan, pengurus: D.pengurus }); simpan(); render(); toast('Semua data dikosongkan');
       });
     });
@@ -4751,12 +4969,18 @@
       var bln = bulanTagihan();
       var kunciBulan = function (x) { return BULAN[+x.slice(5) - 1].slice(0, 3).toLowerCase() + '_' + x.slice(0, 4); };
       var labelStatus = function (st) { return st === 'lunas' ? 'Lunas' : st === 'sebagian' ? 'Sebagian' : 'Belum'; };
-      var kepala = ['keluarga'];
+      /* T8.2: 2 kolom hutang lama sesudah kolom keluarga, sebelum
+         kolom bulan (hutang lama dialokasikan paling dulu, sama
+         seperti urutan tampil di bayar dinamis). */
+      var kepala = ['keluarga', 'hutang_awal_sisa', 'hutang_awal_keterangan'];
       bln.forEach(function (x) { kepala.push(kunciBulan(x) + '_status', kunciBulan(x) + '_sisa'); });
       kepala.push('total_sisa_tunggakan', 'tanggal_bayar_terakhir');
       b.push(kepala);
+      var totalHutangSisa = 0;
       D.kk.forEach(function (k) {
-        var baris = [k.kepala];
+        var hl = hitungTagihanV7(k).hutangLama;
+        totalHutangSisa += hl.sisa;
+        var baris = [k.kepala, hl.sisa, hl.ket || ''];
         bln.forEach(function (x) {
           var r = barisBulanKK(k, x);
           baris.push(r ? labelStatus(r.status) : '', r ? r.sisa : '');
@@ -4764,7 +4988,7 @@
         baris.push(Math.max(sisaKK(k), 0), tglBayarTerakhir(k.id));
         b.push(baris);
       });
-      var total = ['TOTAL TERKUMPUL (uang nyata per bulan tagihan)'];
+      var total = ['TOTAL TERKUMPUL (uang nyata per bulan tagihan)', totalHutangSisa, ''];
       bln.forEach(function (x) { total.push(terkumpulPerBulan(x), ''); });
       total.push(totalTunggakan(), '');
       b.push(total);
