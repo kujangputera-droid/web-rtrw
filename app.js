@@ -89,6 +89,11 @@
     d.nomorSurat = d.nomorSurat || { tahun: new Date().getFullYear(), urut: 0 };
     d.pengaturan = Object.assign({ rt: '01', rw: '01', kelurahan: '', kecamatan: '', kota: '', provinsi: '', alamat: '', iuran: 25000, iuranMulai: bulanKey(), caraBayar: '', pin: '1234' }, d.pengaturan);
     d.kk.forEach(function (k) { k.anggota = k.anggota || []; k.status = k.status || 'tetap'; });
+    /* v7: model keuangan baru (pembayaran/alokasi/tarikan/riwayat nominal).
+       Sekali jalan, ditandai versiKeuangan=7 di dalam migrasiKeuanganV7();
+       hanya menambah/menurunkan, field lama (iuran/kas) tidak dihapus.
+       Jalur pulih JSON dan muat data contoh sama-sama lewat migrasi() ini. */
+    migrasiKeuanganV7(d);
     d.versi = VERSI;
     return d;
   }
@@ -105,25 +110,402 @@
   }
   function cariKK(id) { return D.kk.filter(function (k) { return k.id === id; })[0]; }
   function jiwaTotal() { return D.kk.reduce(function (s, k) { return s + k.anggota.length; }, 0); }
-  function sudahBayar(b, id) { return !!(D.iuran[b] && D.iuran[b][id]); }
-  function bulanTagihan() { var a = [], b = D.pengaturan.iuranMulai || bulanKey(), kini = bulanKey(); var aman = 0; while (b <= kini && aman++ < 120) { a.push(b); b = geserBulan(b, 1); } return a; }
+  /* === LOGIKA-MURNI-KEUANGAN-V7-MULAI (tanpa DOM; diuji
+     qc-shot/uji-v7-model-mock.js dengan mengekstrak blok ini) ===
+     T7.2 (PRD-v7 9A-9D): model tagihan + pembayaran + alokasi bulan
+     tertua + buku kas per wilayah. Sumber kebenaran status adalah
+     pembayaran aktif; D.iuran lama dipertahankan sebagai turunan
+     (sinkronIuranLama) supaya layar lama tetap jalan sampai T7.3.
+     Blok ini hanya memakai D, bulanKey, geserBulan, hariIni, idBaru,
+     simpan (di mock diganti tiruan). Keputusan terkunci: Q10 ubah
+     nominal ditolak bila bulan berlaku sudah ada alokasi; Q11 lebih
+     bayar = kredit KK untuk bulan berikut; Q6 tanggal mundur boleh,
+     tanggal masa depan ditolak. Batas jujur tahap lokal: buku kas
+     dibedakan logis 'rt'/'rw' (+ wilayahId sesi bila ada); data lama
+     tanpa wilayah dianggap buku RT. Pemisahan per id wilayah server
+     menyusul di Fase 2. */
+  function bulanValidV7(s) { return /^\d{4}-(0[1-9]|1[0-2])$/.test(String(s || '')); }
+  function tglValidV7(s) { return /^\d{4}-\d{2}-\d{2}$/.test(String(s || '')); }
+  function daftarBulanV7(dari, sampai) { var a = [], b = dari, aman = 0; while (b <= sampai && aman++ < 240) { a.push(b); b = geserBulan(b, 1); } return a; }
+  function wilayahSesiAman() { try { return (typeof wilayahSesi === 'function') ? wilayahSesi() : ''; } catch (x) { return ''; } }
+  function kkDariIdV7(id) { return (D.kk || []).filter(function (k) { return k.id === id; })[0]; }
+  /* Nominal tagihan bulan X dari riwayat nominal (baris terakhir yang
+     berlaku <= X). Bulan sebelum baris pertama (tunggakan awal lama)
+     memakai nominal baris pertama supaya tidak 0; bendahara wajib
+     memastikan riwayat mencakup bulan tunggakan awalnya. */
+  function nominalBerlaku(bulan) {
+    var r = (D.riwayatNominal || []).slice().sort(function (a, b) { return String(a.berlaku).localeCompare(String(b.berlaku)); });
+    var hasil = null;
+    r.forEach(function (x) { if (String(x.berlaku) <= String(bulan)) hasil = x; });
+    if (hasil) return Number(hasil.nominal) || 0;
+    if (r.length) return Number(r[0].nominal) || 0;
+    return Number((D.pengaturan || {}).iuran) || 0;
+  }
+  /* Bulan pertama KK ditagih. bulanMulai eksplisit menang (boleh lebih
+     awal dari tanggal dibuat = tunggakan awal). bulanNunggakAwal angka
+     = jumlah bulan nunggak sebelum bulan dasar (yang lebih akhir di
+     antara iuranMulai wilayah dan bulan KK dibuat). Tanpa keduanya,
+     KK tidak ditagih bulan sebelum dibuat. */
+  function bulanMulaiKK(kk) {
+    var eksplisit = kk.bulanMulai || (typeof kk.bulanNunggakAwal === 'string' ? kk.bulanNunggakAwal : '');
+    if (bulanValidV7(eksplisit)) return eksplisit;
+    var mulaiWilayah = (D.pengaturan || {}).iuranMulai || bulanKey();
+    var dibuat = kk.dibuat ? String(kk.dibuat).slice(0, 7) : '';
+    var dasar = dibuat && dibuat > mulaiWilayah ? dibuat : mulaiWilayah;
+    var n = Number(kk.bulanNunggakAwal);
+    if (isFinite(n) && n > 0) return geserBulan(dasar, -Math.floor(n));
+    return dasar;
+  }
+  function bulanTagihanKK(kk, sampaiBulan) {
+    var sampai = bulanValidV7(sampaiBulan) ? sampaiBulan : bulanKey();
+    var dari = bulanMulaiKK(kk);
+    if (dari > sampai) return [];
+    return daftarBulanV7(dari, sampai);
+  }
+  function pembayaranAktifV7(kkId, jenis) {
+    return (D.pembayaran || []).filter(function (p) { return !p.batal && p.kkId === kkId && (!jenis || p.jenis === jenis); });
+  }
+  /* Tagihan per bulan: alokasi tersimpan per pembayaran, lalu kredit
+     (lebih bayar Q11) dipakai berurutan ke bulan tertua yang masih
+     bersisa. sisaKredit = kredit yang belum terpakai sampai bulan itu. */
+  function hitungTagihanV7(kk, sampaiBulan) {
+    var pin = {}, kredit = 0;
+    pembayaranAktifV7(kk.id, 'iuran').forEach(function (p) {
+      (p.alokasi || []).forEach(function (a) { pin[a.bulan] = (pin[a.bulan] || 0) + (Number(a.jumlah) || 0); });
+      kredit += Number(p.kredit) || 0;
+    });
+    var baris = bulanTagihanKK(kk, sampaiBulan).map(function (b) {
+      var nominal = nominalBerlaku(b), terbayar = pin[b] || 0;
+      return { bulan: b, nominal: nominal, terbayar: terbayar, sisa: Math.max(nominal - terbayar, 0), status: 'belum' };
+    });
+    baris.forEach(function (r) {
+      if (kredit > 0 && r.sisa > 0) { var pakai = Math.min(r.sisa, kredit); r.terbayar += pakai; r.sisa -= pakai; kredit -= pakai; }
+      r.status = r.sisa <= 0 ? 'lunas' : (r.terbayar > 0 ? 'sebagian' : 'belum');
+    });
+    return { baris: baris, sisaKredit: kredit };
+  }
+  function tagihanKK(kk, sampaiBulan) { return hitungTagihanV7(kk, sampaiBulan).baris; }
+  function statusBulan(kk, bulan) {
+    var r = tagihanKK(kk, bulan).filter(function (x) { return x.bulan === bulan; })[0];
+    return r ? r.status : null;
+  }
+  /* Sisa bersih KK: total sisa tagihan dikurangi kredit belum terpakai.
+     Negatif berarti KK punya lebih bayar (kredit) untuk bulan berikut. */
+  function sisaKK(kk, sampaiBulan) {
+    var h = hitungTagihanV7(kk, sampaiBulan);
+    return h.baris.reduce(function (s, r) { return s + r.sisa; }, 0) - h.sisaKredit;
+  }
+  function kreditKK(kk, sampaiBulan) { return hitungTagihanV7(kk, sampaiBulan).sisaKredit; }
+  function totalTunggakan(sampaiBulan) {
+    return (D.kk || []).reduce(function (s, k) { return s + Math.max(sisaKK(k, sampaiBulan), 0); }, 0);
+  }
+  /* Terkumpul untuk tagihan bulan X = jumlah terbayar semua KK pada
+     bulan itu (dari pembayaran nyata, bukan KK lunas x nominal kini). */
+  function terkumpulPerBulan(bulan) {
+    return (D.kk || []).reduce(function (s, k) {
+      var r = tagihanKK(k, bulan).filter(function (x) { return x.bulan === bulan; })[0];
+      return s + (r ? r.terbayar : 0);
+    }, 0);
+  }
+  /* Pratinjau alokasi bayar dinamis (tanpa menyimpan): uang dipakai ke
+     bulan tertua yang masih bersisa dulu. lebihBayar = kredit (Q11). */
+  function alokasiPembayaran(kk, jumlah, bulanSampai) {
+    var uang = Math.floor(Number(jumlah) || 0); if (uang < 0) uang = 0;
+    var alokasi = [], sisaSesudah = 0;
+    var sesudah = tagihanKK(kk, bulanSampai).map(function (r) {
+      var tambah = 0;
+      if (uang > 0 && r.sisa > 0) { tambah = Math.min(r.sisa, uang); uang -= tambah; alokasi.push({ bulan: r.bulan, jumlah: tambah }); }
+      var terbayar = r.terbayar + tambah, sisa = r.sisa - tambah;
+      sisaSesudah += sisa;
+      return { bulan: r.bulan, nominal: r.nominal, terbayar: terbayar, sisa: sisa, status: sisa <= 0 ? 'lunas' : (terbayar > 0 ? 'sebagian' : 'belum') };
+    });
+    return { alokasi: alokasi, sesudah: sesudah, sisaSesudah: sisaSesudah, lebihBayar: uang };
+  }
+  /* D.iuran lama = turunan: bulan Lunas berisi tanggal bayar terakhir,
+     bulan lain kosong. Layar/CSV lama membaca ini sampai diganti T7.3. */
+  function sinkronIuranLama(kkId) {
+    var kk = kkDariIdV7(kkId); if (!kk) return;
+    D.iuran = D.iuran || {};
+    var tglPerBulan = {}, tglKredit = '';
+    pembayaranAktifV7(kkId, 'iuran').forEach(function (p) {
+      (p.alokasi || []).forEach(function (a) { if (!tglPerBulan[a.bulan] || p.tgl > tglPerBulan[a.bulan]) tglPerBulan[a.bulan] = p.tgl; });
+      if ((Number(p.kredit) || 0) > 0 && p.tgl > tglKredit) tglKredit = p.tgl;
+    });
+    var semua = {};
+    bulanTagihanKK(kk).forEach(function (b) { semua[b] = true; });
+    Object.keys(D.iuran).forEach(function (b) { if (D.iuran[b] && D.iuran[b][kkId]) semua[b] = true; });
+    Object.keys(semua).forEach(function (b) {
+      D.iuran[b] = D.iuran[b] || {};
+      if (statusBulan(kk, b) === 'lunas') D.iuran[b][kkId] = tglPerBulan[b] || tglKredit || hariIni();
+      else delete D.iuran[b][kkId];
+    });
+  }
+  /* 1 pembayaran iuran = tepat 1 baris kas masuk (anti dobel 9C).
+     Tanpa bulanTujuan: alokasi bulan tertua (bayar dinamis). Dengan
+     bulanTujuan: alokasi ke bulan itu saja (jalur tetap per bulan),
+     kelebihan di atas sisa bulan itu menjadi kredit. */
+  function buatPembayaranIuran(kkId, jumlah, tgl, ket, bulanTujuan) {
+    var kk = kkDariIdV7(kkId);
+    if (!kk) return { ok: false, pesan: 'KK tidak ditemukan.' };
+    var jml = Math.floor(Number(jumlah) || 0);
+    if (jml <= 0) return { ok: false, pesan: 'Jumlah harus lebih dari 0.' };
+    var tanggal = tgl || hariIni();
+    if (!tglValidV7(tanggal)) return { ok: false, pesan: 'Tanggal bayar tidak valid.' };
+    if (tanggal > hariIni()) return { ok: false, pesan: 'Tanggal bayar tidak boleh di masa depan.' };
+    var alokasi, kredit;
+    if (bulanTujuan) {
+      if (!bulanValidV7(bulanTujuan)) return { ok: false, pesan: 'Bulan tujuan tidak valid.' };
+      var baris = tagihanKK(kk).filter(function (r) { return r.bulan === bulanTujuan; })[0];
+      if (!baris) return { ok: false, pesan: 'Bulan itu di luar tagihan KK ini.' };
+      if (baris.sisa <= 0) return { ok: false, pesan: 'Bulan itu sudah lunas.' };
+      var pakai = Math.min(jml, baris.sisa);
+      alokasi = [{ bulan: bulanTujuan, jumlah: pakai }]; kredit = jml - pakai;
+    } else {
+      var pratinjau = alokasiPembayaran(kk, jml, bulanKey());
+      alokasi = pratinjau.alokasi; kredit = pratinjau.lebihBayar;
+    }
+    var pid = idBaru('pb'), kid = idBaru('ks');
+    var dasarKet = bulanTujuan ? 'Iuran ' + bulanTujuan + ' — ' + kk.kepala : 'Iuran — ' + kk.kepala;
+    var p = { id: pid, kkId: kkId, jenis: 'iuran', jumlah: jml, tgl: tanggal, ket: ket || '', alokasi: alokasi, kredit: kredit, wilayah: 'rt', wilayahId: wilayahSesiAman(), kasId: kid, ref: bulanTujuan ? 'iuran:' + bulanTujuan + ':' + kkId : 'pembayaran:' + pid, batal: false, sumber: bulanTujuan ? 'tetap' : 'dinamis', dibuat: hariIni() };
+    D.pembayaran = D.pembayaran || []; D.pembayaran.push(p);
+    D.kas = D.kas || [];
+    D.kas.push({ id: kid, tgl: tanggal, jenis: 'masuk', kategori: 'Iuran', ket: ket ? dasarKet + ' · ' + ket : dasarKet, jumlah: jml, ref: p.ref, pembayaranId: pid, wilayah: 'rt', wilayahId: p.wilayahId });
+    sinkronIuranLama(kkId); simpan();
+    return { ok: true, pembayaran: p };
+  }
+  /* Batal = tandai pembayaran batal (riwayat tidak ditimpa) + hapus
+     baris kas terkait dalam langkah yang sama, saldo kembali. */
+  function batalPembayaran(id) {
+    var p = (D.pembayaran || []).filter(function (x) { return x.id === id; })[0];
+    if (!p) return { ok: false, pesan: 'Pembayaran tidak ditemukan.' };
+    if (p.batal) return { ok: false, pesan: 'Pembayaran sudah dibatalkan.' };
+    p.batal = true;
+    D.kas = (D.kas || []).filter(function (x) { return x.pembayaranId !== id && x.id !== p.kasId; });
+    if (p.jenis === 'iuran') sinkronIuranLama(p.kkId);
+    simpan();
+    return { ok: true, pembayaran: p };
+  }
+  /* T7.9 (PRD 7A-5): batal lunas per bulan hanya membatalkan alokasi
+     bulan itu dari pembayaran terkait — pembayaran dinamis multi-bulan
+     tidak ikut batal seluruhnya. Alokasi bulan itu dihapus, jumlah
+     pembayaran + baris kas terhubung berkurang sebesar alokasi itu,
+     kredit pembayaran tidak diubah (tetap dipakai FIFO oleh
+     hitungTagihanV7 ke bulan tertua bersisa, jadi tidak hilang/dobel
+     dan jumlah = alokasi + kredit tetap utuh). Bila alokasi tersisa
+     kosong, pembayaran dibatalkan penuh + baris kas dihapus — sama
+     persis dengan batalPembayaran (jalur tetap 1 bulan tidak berubah). */
+  function batalAlokasiBulan(pembayaranId, bulan) {
+    var p = (D.pembayaran || []).filter(function (x) { return x.id === pembayaranId; })[0];
+    if (!p) return { ok: false, pesan: 'Pembayaran tidak ditemukan.' };
+    if (p.batal) return { ok: false, pesan: 'Pembayaran sudah dibatalkan.' };
+    if (p.jenis !== 'iuran') return { ok: false, pesan: 'Hanya pembayaran iuran yang punya alokasi bulan.' };
+    var jmlBatal = (p.alokasi || []).filter(function (a) { return a.bulan === bulan; }).reduce(function (s, a) { return s + (Number(a.jumlah) || 0); }, 0);
+    if (jmlBatal <= 0) return { ok: false, pesan: 'Tidak ada alokasi bulan itu pada pembayaran ini.' };
+    var adaBulanLain = (p.alokasi || []).some(function (a) { return a.bulan !== bulan; });
+    if (!adaBulanLain) {
+      var hasilPenuh = batalPembayaran(pembayaranId);
+      if (hasilPenuh.ok) hasilPenuh.jumlahDibatalkan = jmlBatal;
+      return hasilPenuh;
+    }
+    p.alokasi = (p.alokasi || []).filter(function (a) { return a.bulan !== bulan; });
+    p.jumlah = (Number(p.jumlah) || 0) - jmlBatal;
+    (D.kas || []).forEach(function (x) { if (x.pembayaranId === pembayaranId || (p.kasId && x.id === p.kasId)) x.jumlah = (Number(x.jumlah) || 0) - jmlBatal; });
+    D.kas = (D.kas || []).filter(function (x) { return !((x.pembayaranId === pembayaranId || (p.kasId && x.id === p.kasId)) && (Number(x.jumlah) || 0) <= 0); });
+    sinkronIuranLama(p.kkId);
+    simpan();
+    return { ok: true, pembayaran: p, jumlahDibatalkan: jmlBatal };
+  }
+  /* Buku kas per wilayah: tanpa argumen = semua baris (kompatibilitas
+     layar lama); 'rt'/'rw' = buku logis tahap lokal; id wilayah sesi
+     juga cocok lewat wilayahId. Baris lama tanpa wilayah = buku RT. */
+  function bukuKas(wilayah) {
+    var semua = D.kas || [];
+    if (!wilayah) return semua.slice();
+    return semua.filter(function (x) { return (x.wilayah || 'rt') === wilayah || x.wilayahId === wilayah; });
+  }
+  function saldoBuku(wilayah, sampai) {
+    return bukuKas(wilayah).reduce(function (s, x) { return (!sampai || x.tgl <= sampai) ? s + (x.jenis === 'masuk' ? 1 : -1) * (Number(x.jumlah) || 0) : s; }, 0);
+  }
+  function saldo(sampai, wilayah) { return saldoBuku(wilayah, sampai); }
+  function kasBulan(b, wilayah) {
+    var m = 0, k = 0;
+    /* T7.7 (PRD 17B poin 7): baris Saldo awal BUKAN pemasukan bulan
+       berjalan — tidak dihitung di kartu masuk bulan ini maupun batang
+       grafik. Saldo awal tetap masuk saldo akhir/saldo berjalan lewat
+       saldoBuku dan hitungLaporan. Satu aturan di fungsi bersama ini
+       supaya Ringkasan, Kas, grafik, dan laporan tidak beda angka. */
+    bukuKas(wilayah).forEach(function (x) { if (String(x.tgl || '').slice(0, 7) === b && x.kategori !== 'Saldo awal') { if (x.jenis === 'masuk') m += Number(x.jumlah) || 0; else k += Number(x.jumlah) || 0; } });
+    return { masuk: m, keluar: k };
+  }
+  /* T7.7 (RT-1/RW-1, PRD 8D): SATU fungsi hitung bersama Ringkasan.
+     Semua angka dari sumber yang sama dengan Laporan Kas Utama
+     (saldoBuku/kasBulan/bukuKas + tagihanKK/sisaKK/totalTunggakan):
+     saldo akhir buku, masuk/keluar bulan berjalan (tanpa saldo awal),
+     data grafik N bulan (batang tanpa saldo awal + saldo akhir bulan),
+     dan khusus RT persen lunas bulan berjalan (KK Lunas ÷ KK ditagih
+     bulan itu dari tagihanKK), total tunggakan, dan daftar perlu
+     diingatkan (sisa > 0 urut terbesar). Dilarang hitung terpisah di
+     render Ringkasan vs laporan. */
+  function hitungRingkasan(wilayah, bulan, nGrafik) {
+    bulan = bulan || bulanKey();
+    var n = nGrafik || 6, grafik = [], b = geserBulan(bulan, -(n - 1));
+    for (var i = 0; i < n; i++) {
+      var k = kasBulan(b, wilayah);
+      var akhir = new Date(+b.slice(0, 4), +b.slice(5), 0);
+      var tglAkhir = akhir.getFullYear() + '-' + String(akhir.getMonth() + 1).padStart(2, '0') + '-' + String(akhir.getDate()).padStart(2, '0');
+      grafik.push({ b: b, masuk: k.masuk, keluar: k.keluar, saldo: saldoBuku(wilayah, tglAkhir) });
+      b = geserBulan(b, 1);
+    }
+    var km = kasBulan(bulan, wilayah);
+    var hasil = { wilayah: wilayah, bulan: bulan, saldoAkhir: saldoBuku(wilayah), masukBulan: km.masuk, keluarBulan: km.keluar, grafik: grafik };
+    if (wilayah === 'rt') {
+      var ditagih = 0, lunas = 0;
+      (D.kk || []).forEach(function (kk) {
+        var r = tagihanKK(kk, bulan).filter(function (x) { return x.bulan === bulan; })[0];
+        if (r) { ditagih++; if (r.status === 'lunas') lunas++; }
+      });
+      hasil.lunasN = lunas; hasil.ditagihN = ditagih;
+      hasil.persenLunas = ditagih ? Math.round(lunas / ditagih * 100) : 0;
+      hasil.totalTunggakan = totalTunggakan(bulan);
+      hasil.perluDiingatkan = (D.kk || []).map(function (kk) { return { k: kk, t: tunggakan(kk), sisa: Math.max(sisaKK(kk, bulan), 0) }; }).filter(function (x) { return x.sisa > 0; }).sort(function (a, c) { return c.sisa - a.sisa; });
+    }
+    return hasil;
+  }
+  /* Tarikan lain (model saja; layar di T7.4). Target per KK boleh
+     kosong (bebas/sukarela). Pembayaran tarikan masuk buku kas
+     berlabel nama tarikan, tanpa alokasi silang ke iuran. */
+  function buatTarikan(nama, targetPerKK, tglMulai, ket) {
+    var nm = String(nama || '').trim();
+    if (!nm) return { ok: false, pesan: 'Nama tarikan wajib diisi.' };
+    var target = (targetPerKK == null || targetPerKK === '') ? null : Math.floor(Number(targetPerKK) || 0);
+    if (target !== null && target <= 0) return { ok: false, pesan: 'Target per KK harus lebih dari 0 atau dikosongkan.' };
+    var t = { id: idBaru('tr'), nama: nm, targetPerKK: target, tglMulai: tglValidV7(tglMulai) ? tglMulai : hariIni(), status: 'terbuka', ket: ket || '', wilayah: 'rt', wilayahId: wilayahSesiAman() };
+    D.tarikan = D.tarikan || []; D.tarikan.push(t); simpan();
+    return { ok: true, tarikan: t };
+  }
+  function tutupTarikan(id) {
+    var t = (D.tarikan || []).filter(function (x) { return x.id === id; })[0];
+    if (!t) return { ok: false, pesan: 'Tarikan tidak ditemukan.' };
+    t.status = 'ditutup'; simpan();
+    return { ok: true, tarikan: t };
+  }
+  function buatPembayaranTarikan(kkId, tarikanId, jumlah, tgl, ket) {
+    var kk = kkDariIdV7(kkId);
+    if (!kk) return { ok: false, pesan: 'KK tidak ditemukan.' };
+    var t = (D.tarikan || []).filter(function (x) { return x.id === tarikanId; })[0];
+    if (!t) return { ok: false, pesan: 'Tarikan tidak ditemukan.' };
+    if (t.status === 'ditutup') return { ok: false, pesan: 'Tarikan sudah ditutup.' };
+    var jml = Math.floor(Number(jumlah) || 0);
+    if (jml <= 0) return { ok: false, pesan: 'Jumlah harus lebih dari 0.' };
+    var tanggal = tgl || hariIni();
+    if (!tglValidV7(tanggal)) return { ok: false, pesan: 'Tanggal bayar tidak valid.' };
+    if (tanggal > hariIni()) return { ok: false, pesan: 'Tanggal bayar tidak boleh di masa depan.' };
+    var pid = idBaru('pb'), kid = idBaru('ks');
+    var p = { id: pid, kkId: kkId, jenis: 'tarikan', tarikanId: tarikanId, jumlah: jml, tgl: tanggal, ket: ket || '', alokasi: [], kredit: 0, wilayah: 'rt', wilayahId: wilayahSesiAman(), kasId: kid, ref: 'pembayaran:' + pid, batal: false, sumber: 'tarikan', dibuat: hariIni() };
+    D.pembayaran = D.pembayaran || []; D.pembayaran.push(p);
+    D.kas = D.kas || [];
+    D.kas.push({ id: kid, tgl: tanggal, jenis: 'masuk', kategori: t.nama, ket: 'Tarikan ' + t.nama + ' — ' + kk.kepala + (ket ? ' · ' + ket : ''), jumlah: jml, ref: p.ref, pembayaranId: pid, wilayah: 'rt', wilayahId: p.wilayahId });
+    simpan();
+    return { ok: true, pembayaran: p };
+  }
+  function statusTarikanKK(kk, tarikan) {
+    var t = (tarikan && typeof tarikan === 'object') ? tarikan : (D.tarikan || []).filter(function (x) { return x.id === tarikan; })[0];
+    if (!t) return { terbayar: 0, target: null, sisa: null, status: 'belum' };
+    var terbayar = pembayaranAktifV7(kk.id, 'tarikan').filter(function (p) { return p.tarikanId === t.id; }).reduce(function (s, p) { return s + (Number(p.jumlah) || 0); }, 0);
+    if (t.targetPerKK == null) return { terbayar: terbayar, target: null, sisa: null, status: terbayar > 0 ? 'bebas' : 'belum' };
+    var sisa = Math.max(t.targetPerKK - terbayar, 0);
+    return { terbayar: terbayar, target: t.targetPerKK, sisa: sisa, status: sisa <= 0 ? 'lunas' : (terbayar > 0 ? 'sebagian' : 'belum') };
+  }
+  /* Q10: nominal baru ditolak bila bulan berlaku atau sesudahnya sudah
+     ada alokasi pembayaran (tagihan lama tidak berubah surut). */
+  function tambahRiwayatNominal(berlaku, nominal) {
+    if (!bulanValidV7(berlaku)) return { ok: false, pesan: 'Bulan berlaku tidak valid.' };
+    var nom = Math.floor(Number(nominal) || 0);
+    if (nom <= 0) return { ok: false, pesan: 'Nominal harus lebih dari 0.' };
+    var terkunci = (D.pembayaran || []).some(function (p) {
+      return !p.batal && p.jenis === 'iuran' && (p.alokasi || []).some(function (a) { return String(a.bulan) >= String(berlaku); });
+    });
+    if (terkunci) return { ok: false, pesan: 'Nominal tidak bisa berlaku surut: bulan itu atau sesudahnya sudah ada pembayaran. Pilih bulan berikutnya.' };
+    D.riwayatNominal = (D.riwayatNominal || []).filter(function (x) { return String(x.berlaku) !== String(berlaku); });
+    D.riwayatNominal.push({ berlaku: berlaku, nominal: nom });
+    D.riwayatNominal.sort(function (a, b) { return String(a.berlaku).localeCompare(String(b.berlaku)); });
+    if (D.pengaturan && String(berlaku) <= bulanKey()) D.pengaturan.iuran = nominalBerlaku(bulanKey());
+    simpan();
+    return { ok: true };
+  }
+  /* Q12 (model; penegakan di form Kas pada T7.5): cicilan iuran tidak
+     boleh dicatat sebagai kas manual kategori Iuran tanpa pembayaran. */
+  function validasiKasManual(kategori) {
+    if (String(kategori || '') === 'Iuran') return { ok: false, pesan: 'Iuran tidak dicatat lewat kas manual. Pakai Bayar dinamis supaya tidak dobel.' };
+    return { ok: true, pesan: '' };
+  }
+  /* Wrapper kompatibilitas layar lama (diganti penuh di T7.3): perilaku
+     sekarang turunan dari pembayaran, bukan lagi D.iuran biner. */
+  function sudahBayar(b, id) {
+    var kk = kkDariIdV7(id);
+    return !!kk && statusBulan(kk, b) === 'lunas';
+  }
+  function bulanTagihan() {
+    var mulai = (D.pengaturan || {}).iuranMulai || bulanKey();
+    return daftarBulanV7(mulai, bulanKey());
+  }
   function tunggakan(kk) {
-    var awal = kk.dibuat ? kk.dibuat.slice(0, 7) : '';
-    return bulanTagihan().filter(function (b) { return b >= awal && !sudahBayar(b, kk.id); });
+    return tagihanKK(kk).filter(function (r) { return r.sisa > 0; }).map(function (r) { return r.bulan; });
   }
   function setLunas(b, id, lunas) {
-    D.iuran[b] = D.iuran[b] || {};
-    var ref = 'iuran:' + b + ':' + id, k = cariKK(id);
-    D.kas = D.kas.filter(function (x) { return x.ref !== ref; });
+    var kk = kkDariIdV7(id); if (!kk) return;
     if (lunas) {
-      D.iuran[b][id] = hariIni();
-      D.kas.push({ id: idBaru('ks'), tgl: hariIni(), jenis: 'masuk', kategori: 'Iuran', ket: 'Iuran ' + b + ' — ' + k.kepala, jumlah: Number(D.pengaturan.iuran) || 0, ref: ref });
-    } else delete D.iuran[b][id];
-    simpan();
+      var baris = tagihanKK(kk).filter(function (r) { return r.bulan === b; })[0];
+      if (!baris || baris.sisa <= 0) return;
+      buatPembayaranIuran(id, baris.sisa, hariIni(), '', b);
+    } else {
+      /* T7.9: batal hanya alokasi bulan itu per pembayaran (PRD 7A-5);
+         bulan lain dari pembayaran dinamis yang sama tetap utuh. */
+      pembayaranAktifV7(id, 'iuran').filter(function (p) {
+        return (p.alokasi || []).some(function (a) { return a.bulan === b; });
+      }).forEach(function (p) { batalAlokasiBulan(p.id, b); });
+    }
   }
-  function saldo(sampai) { return D.kas.reduce(function (s, x) { return (!sampai || x.tgl <= sampai) ? s + (x.jenis === 'masuk' ? 1 : -1) * x.jumlah : s; }, 0); }
-  function kasBulan(b) { var m = 0, k = 0; D.kas.forEach(function (x) { if (x.tgl.slice(0, 7) === b) { if (x.jenis === 'masuk') m += x.jumlah; else k += x.jumlah; } }); return { masuk: m, keluar: k }; }
+  /* Migrasi v6.1 ke v7 sekali jalan (9D): tiap entri lunas lama jadi
+     1 pembayaran penuh; jumlah dari baris kas ber-ref pasangannya bila
+     ada (baris itu menjadi baris kas pembayaran, tidak digandakan),
+     bila tidak ada dari nominal pengaturan + tanda migrasi dan TANPA
+     baris kas baru supaya saldo tidak berubah. Entri tanpa KK
+     dilewati + dicatat di logMigrasi. Field lama tidak dihapus. */
+  function migrasiKeuanganV7(d) {
+    d.pembayaran = d.pembayaran || []; d.tarikan = d.tarikan || [];
+    d.riwayatNominal = d.riwayatNominal || []; d.kategoriTambahan = d.kategoriTambahan || [];
+    d.logMigrasi = d.logMigrasi || []; d.kas = d.kas || []; d.iuran = d.iuran || {}; d.kk = d.kk || [];
+    if (d.versiKeuangan === 7) return d;
+    if (!d.riwayatNominal.length) {
+      d.riwayatNominal.push({ berlaku: (d.pengaturan && d.pengaturan.iuranMulai) || bulanKey(), nominal: Number(d.pengaturan && d.pengaturan.iuran) || 0 });
+    }
+    d.kas.forEach(function (x) { if (!x.wilayah) x.wilayah = 'rt'; });
+    var kkAda = {};
+    d.kk.forEach(function (k) { kkAda[k.id] = k; });
+    var kasPerRef = {};
+    d.kas.forEach(function (x) { if (x.ref) kasPerRef[x.ref] = x; });
+    Object.keys(d.iuran).sort().forEach(function (b) {
+      Object.keys(d.iuran[b] || {}).sort().forEach(function (kkId) {
+        var tglLama = d.iuran[b][kkId];
+        if (!kkAda[kkId]) { d.logMigrasi.push('Migrasi v7: entri lunas ' + b + ' untuk KK tidak dikenal (' + kkId + ') dilewati.'); return; }
+        var ref = 'iuran:' + b + ':' + kkId, barisKas = kasPerRef[ref];
+        var jumlah = barisKas ? (Number(barisKas.jumlah) || 0) : (Number(d.pengaturan && d.pengaturan.iuran) || 0);
+        var pid = idBaru('pb');
+        d.pembayaran.push({ id: pid, kkId: kkId, jenis: 'iuran', jumlah: jumlah, tgl: (barisKas && barisKas.tgl) || tglLama || hariIni(), ket: barisKas ? (barisKas.ket || '') : ('Iuran ' + b + ' — ' + (kkAda[kkId].kepala || '') + ' (migrasi v7)'), alokasi: [{ bulan: b, jumlah: jumlah }], kredit: 0, wilayah: 'rt', wilayahId: '', kasId: barisKas ? barisKas.id : '', ref: ref, batal: false, sumber: 'migrasi', dibuat: hariIni() });
+        if (barisKas) barisKas.pembayaranId = pid;
+        else d.logMigrasi.push('Migrasi v7: lunas ' + b + ' (' + kkId + ') tanpa baris kas pasangan; pembayaran dicatat dari nominal pengaturan, saldo tidak diubah.');
+      });
+    });
+    d.versiKeuangan = 7;
+    return d;
+  }
+  /* === LOGIKA-MURNI-KEUANGAN-V7-AKHIR === */
   function namaRT() { var p = D.pengaturan; return 'RT ' + p.rt + ' / RW ' + p.rw; }
+  /* T7.6: label buku RW untuk judul layar/laporan RW (PRD 6C: judul
+     wajib menyebut wilayahnya agar buku RT dan RW tidak tertukar). */
+  function namaRW() { return 'RW ' + D.pengaturan.rw; }
+  function labelBuku(buku) { return buku === 'rw' ? namaRW() : namaRT(); }
 
   /* ========== 3. Tema (kontrak customizer Maliki Studio) ========== */
   var FONT = ['Plus Jakarta Sans', 'Inter', 'Poppins', 'DM Sans', 'Space Grotesk', 'Nunito'];
@@ -211,11 +593,37 @@
      admin_rw halaman RW + Kelola Pengurus wilayah RW-nya (v6 T6.4) + Akun
      saya; pengurus 8 menu dasar + Akun saya; admin_rt + Kelola Pengurus +
      Log; superadmin semua. */
+  /* T7.6 (PRD 5 L2-L4 + 6C): menu keuangan membawa buku pemiliknya
+     ('rt'/'rw'). menuBoleh/menuUntuk menyaring buku menurut jenis
+     wilayah sesi (jenisWilayahSesi): admin_rw + pengurus wilayah RW
+     hanya buku RW; admin_rt + pengurus wilayah RT hanya buku RT;
+     Superadmin mengikuti wilayah yang dipilih di pemilih wilayah.
+     Menu tanpa buku (Warga, Info, dll.) tetap per peran seperti
+     sebelumnya. */
   var MENU = [
-    { id: 'ringkas', label: 'Ringkas', ikon: 'ringkas', peran: ['superadmin', 'admin_rt', 'pengurus'] },
+    { id: 'ringkas', label: 'Ringkas', ikon: 'ringkas', peran: ['superadmin', 'admin_rt', 'pengurus'], buku: 'rt' },
     { id: 'warga', label: 'Warga', ikon: 'warga', peran: ['superadmin', 'admin_rt', 'pengurus'] },
-    { id: 'iuran', label: 'Iuran', ikon: 'iuran', peran: ['superadmin', 'admin_rt', 'pengurus'] },
-    { id: 'kas', label: 'Kas', ikon: 'kas', peran: ['superadmin', 'admin_rt', 'pengurus'] },
+    { id: 'iuran', label: 'Iuran', ikon: 'iuran', peran: ['superadmin', 'admin_rt', 'pengurus'], buku: 'rt' },
+    /* T7.3 (Q2 terkunci 1 Des 2026): Report Tunggakan menu sendiri di
+       panel RT, bukan tab di Iuran. Peran sama dengan Iuran (RT saja;
+       admin_rw tidak melihat keuangan RT). */
+    { id: 'tunggakan', label: 'Report Tunggakan', labelPendek: 'Tunggakan', ikon: 'iuran', peran: ['superadmin', 'admin_rt', 'pengurus'], buku: 'rt' },
+    /* T7.4 (RT-6, Q3 terkunci): Tarikan Lain hanya panel RT; admin_rw
+       tidak melihat keuangan RT dan tidak punya tarikan per KK. */
+    { id: 'tarikan', label: 'Tarikan Lain', labelPendek: 'Tarikan', ikon: 'dompet', peran: ['superadmin', 'admin_rt', 'pengurus'], buku: 'rt' },
+    { id: 'kas', label: 'Kas', ikon: 'kas', peran: ['superadmin', 'admin_rt', 'pengurus'], buku: 'rt' },
+    /* T7.5 (RT-8): Laporan Kas Utama RT menu sendiri di panel RT —
+       satu buku uang RT urut tanggal + saldo berjalan + ekspor CSV
+       berblok ringkasan (Q8). admin_rw tidak melihat keuangan RT. */
+    { id: 'laporan', label: 'Laporan Kas', labelPendek: 'Laporan', ikon: 'kas', peran: ['superadmin', 'admin_rt', 'pengurus'], buku: 'rt' },
+    /* T7.6 (RW-1/RW-2/RW-3): panel RW hanya kas RW — Ringkasan RW
+       keuangan, Kas RW, Laporan Kas Utama RW. Tanpa Iuran, Report
+       Tunggakan, Tarikan per KK (Q3), dan tanpa fitur setoran
+       RT ke RW khusus (Q1): pembayaran RT ke RW bila ada dicatat
+       sebagai kas biasa oleh bendahara masing-masing wilayah. */
+    { id: 'ringkas-rw', label: 'Ringkasan RW', labelPendek: 'Ringkasan', ikon: 'ringkas', peran: ['superadmin', 'admin_rw', 'pengurus'], buku: 'rw' },
+    { id: 'kas-rw', label: 'Kas RW', ikon: 'kas', peran: ['superadmin', 'admin_rw', 'pengurus'], buku: 'rw' },
+    { id: 'laporan-rw', label: 'Laporan Kas RW', labelPendek: 'Laporan', ikon: 'kas', peran: ['superadmin', 'admin_rw', 'pengurus'], buku: 'rw' },
     { id: 'info', label: 'Info', ikon: 'info', peran: ['superadmin', 'admin_rt', 'pengurus'] },
     { id: 'usaha', label: 'Usaha', ikon: 'dompet', peran: ['superadmin', 'admin_rt', 'pengurus'] },
     { id: 'surat', label: 'Surat', ikon: 'surat', peran: ['superadmin', 'admin_rt', 'pengurus'] },
@@ -233,8 +641,13 @@
     { id: 'akun', label: 'Akun saya', ikon: 'jiwa', peran: ['superadmin', 'admin_rw', 'admin_rt', 'pengurus'] }
   ];
   function cariMenu(id) { return MENU.filter(function (m) { return m.id === id; })[0]; }
-  function menuBoleh(id, peran) { var m = cariMenu(id); return !!m && (!m.peran || m.peran.indexOf(peran) >= 0); }
-  function menuUntuk(peran) { return MENU.filter(function (m) { return !peran || !m.peran || m.peran.indexOf(peran) >= 0; }); }
+  /* T7.6: menu berbuku ('rt'/'rw') hanya untuk sesi berjenis wilayah
+     sama. Jenis belum diketahui (daftar wilayah belum termuat /
+     mode demo tanpa sesi) = belum disaring; render() memuat daftar
+     wilayah sekali untuk pengurus/Superadmin lalu menggambar ulang. */
+  function bukuBoleh(m) { var j = jenisWilayahSesi(); return !m.buku || !j || j === m.buku; }
+  function menuBoleh(id, peran) { var m = cariMenu(id); return !!m && (!m.peran || m.peran.indexOf(peran) >= 0) && bukuBoleh(m); }
+  function menuUntuk(peran) { return MENU.filter(function (m) { return (!peran || !m.peran || m.peran.indexOf(peran) >= 0) && bukuBoleh(m); }); }
   var JENIS_USAHA = ['Makanan & Minuman', 'Jasa', 'Produk / Barang', 'Lainnya'];
   var terbuka = DEMO || sessionStorage.getItem('website-rt-buka') === '1';
   var HAL = {};
@@ -340,6 +753,9 @@
   }
   /* Daftar wilayah aktif (cache per sesi halaman). */
   var daftarWilayah = null;
+  /* T7.6: penanda muat daftar wilayah sekali dari render() (jenis
+     wilayah sesi pengurus/Superadmin); mencegah muat berulang. */
+  var wilayahDiminta = false;
   function muatWilayah() {
     if (daftarWilayah) return Promise.resolve(daftarWilayah);
     var c = sb();
@@ -786,10 +1202,19 @@
     /* PIN sementara (habis reset Pak RT): wajib ganti PIN di Akun saya
        sebelum bisa buka menu lain. */
     if (panel && s && s.pin_sementara && r.hal !== 'akun') { location.hash = '#/panel/akun'; toast('PIN sementara — ganti PIN dulu di Akun saya', 'bahaya'); return; }
+    /* T7.6: jenis wilayah pengurus/Superadmin baru diketahui sesudah
+       daftar wilayah termuat; muat sekali lalu gambar ulang supaya
+       menu buku RT/RW tersaring benar (admin_rt/admin_rw jenisnya
+       sudah pasti dari peran, tidak perlu menunggu). */
+    if (panel && s && !DEMO && !daftarWilayah && !wilayahDiminta && (s.peran === 'pengurus' || s.peran === 'superadmin')) {
+      wilayahDiminta = true;
+      muatWilayah().then(function () { render(); }).catch(function () {});
+    }
     /* Gating peran (Pekerja 3): menu di luar hak peran dilempar ke menu
-       awal peran itu + toast. admin_rw -> Halaman RW, peran lain -> Ringkas. */
+       awal peran itu + toast. admin_rw -> Halaman RW, sesi buku RW ->
+       Ringkasan RW, peran lain -> Ringkas. */
     if (panel && s && !menuBoleh(r.hal, s.peran)) {
-      var tujuan = s.peran === 'admin_rw' ? 'rw' : 'ringkas';
+      var tujuan = s.peran === 'admin_rw' ? 'rw' : jenisWilayahSesi() === 'rw' ? 'ringkas-rw' : 'ringkas';
       if (r.hal !== tujuan) { location.hash = '#/panel/' + tujuan; toast('Menu ini bukan untuk peran Anda', 'bahaya'); return; }
     }
     document.body.classList.toggle('panel', panel);
@@ -928,7 +1353,7 @@
       { w: 'hijau', ik: 'info', j: 'Baca kabar terbaru', d: peng.length + ' pengumuman di papan warga', a: '#pengumuman', t: 'Buka papan' },
       { w: 'kuning', ik: 'kalender', j: 'Ikut kegiatan', d: ag.length ? ag.length + ' agenda menunggu kehadiran Anda' : 'Belum ada agenda baru', a: '#agenda', t: 'Lihat agenda' },
       { w: 'ungu', ik: 'surat', j: 'Urus surat pengantar', d: 'Kirim nama & keperluan ke Sekretaris', a: sek ? waLink(sek.wa, 'Assalamualaikum ' + sek.jabatan + ' ' + namaRT() + ', saya ingin minta surat pengantar untuk keperluan: ') : '#kontak', t: 'Minta via WA', luar: !!sek },
-      { w: 'oranye', ik: 'iuran', j: 'Bayar iuran bulanan', d: rp(D.pengaturan.iuran) + ' per KK tiap bulan, tunai atau transfer', a: '#kontak', t: 'Hubungi Bendahara' },
+      { w: 'oranye', ik: 'iuran', j: 'Bayar iuran bulanan', d: rp(nominalBerlaku(bulanKey())) + ' per KK tiap bulan, tunai atau transfer', a: '#kontak', t: 'Hubungi Bendahara' },
       { w: 'hijau', ik: 'dompet', j: 'Lihat usaha warga', d: (D.usaha || []).filter(function (u) { return u.aktif; }).length + ' usaha warga di lingkungan ini', a: '#/usaha', t: 'Buka direktori' }
     ];
     return '<section class="pahlawan">' +
@@ -1020,23 +1445,26 @@
   /* ========== 6. Halaman pengurus ========== */
   // --- Ringkas
   HAL.ringkas = function () {
-    var b = bulanKey(), lunas = D.kk.filter(function (k) { return sudahBayar(b, k.id); }).length, pers = D.kk.length ? Math.round(lunas / D.kk.length * 100) : 0;
+    /* T7.7 (RT-1, PRD 8D): semua angka keuangan dari hitungRingkasan
+       buku 'rt' — sumber yang sama dengan Laporan Kas Utama RT.
+       Sebelumnya layar ini membaca saldo()/kasBulan() tanpa wilayah
+       (semua buku tercampur RT+RW) dan persen dari D.kk.length. */
+    var b = bulanKey(), r = hitungRingkasan('rt', b), lunas = r.lunasN, pers = r.persenLunas;
     var tetap = D.kk.filter(function (k) { return k.status === 'tetap'; }).length;
     var l = 0, p = 0; D.kk.forEach(function (k) { k.anggota.forEach(function (a) { if (a.jk === 'P') p++; else l++; }); });
-    var km = kasBulan(b);
-    var nunggak = D.kk.map(function (k) { return { k: k, t: tunggakan(k) }; }).filter(function (x) { return x.t.length; }).sort(function (a, c) { return c.t.length - a.t.length; });
+    var nunggak = r.perluDiingatkan;
     var jam = new Date().getHours(), sapa = jam < 11 ? 'Selamat pagi' : jam < 15 ? 'Selamat siang' : jam < 18 ? 'Selamat sore' : 'Selamat malam';
     var ag = infoDatang().slice(0, 3);
     return '<section class="sapa-kartu"><div><small>' + tglHari(hariIni()) + ' · ' + e(namaRT()) + '</small><h1>' + sapa + ', ' + e((sesi() && sesi().nama) || 'Pengurus') + '</h1><p>' + (nunggak.length ? nunggak.length + ' KK perlu diingatkan iurannya' : 'Semua iuran lancar') + (ag.length ? ' · agenda berikutnya: ' + e(ag[0].judul) : '') + '.</p></div><div class="baris-aksi"><a class="btn" href="#/panel/warga/baru">' + ik('tambah') + 'Tambah KK</a><a class="btn btn-garis" href="#/panel/info/baru">' + ik('info') + 'Umumkan</a></div></section>' +
       '<div class="grid grid-4 stagger" style="margin-bottom:16px">' +
       '<div class="kartu stat p-hijau"><div class="label"><i>' + ik('warga') + '</i>Kepala keluarga</div><div class="nilai" data-hitung="' + D.kk.length + '">0</div><div class="sub">' + tetap + ' tetap · ' + (D.kk.length - tetap) + ' kontrak</div></div>' +
       '<div class="kartu stat p-kuning"><div class="label"><i>' + ik('jiwa') + '</i>Jumlah jiwa</div><div class="nilai" data-hitung="' + (l + p) + '">0</div><div class="sub">' + l + ' laki-laki · ' + p + ' perempuan</div></div>' +
-      '<div class="kartu stat p-oranye"><div class="label"><i class="aksen">' + ik('iuran') + '</i>Iuran ' + BULAN[new Date().getMonth()] + '</div><div class="nilai">' + pers + '%</div><div class="batang" role="progressbar" aria-label="Persentase KK lunas" aria-valuenow="' + pers + '" aria-valuemin="0" aria-valuemax="100"><span style="width:' + pers + '%"></span></div><div class="sub" style="margin-top:6px">' + lunas + ' dari ' + D.kk.length + ' KK lunas</div></div>' +
-      '<div class="kartu stat p-ungu"><div class="label"><i>' + ik('dompet') + '</i>Saldo kas</div><div class="nilai" data-rp data-hitung="' + saldo() + '">0</div><div class="sub"><span class="masuk">+' + rpPendek(km.masuk) + '</span> · <span class="keluar">−' + rpPendek(km.keluar) + '</span> bulan ini</div></div></div>' +
+      '<div class="kartu stat p-oranye"><div class="label"><i class="aksen">' + ik('iuran') + '</i>Iuran ' + BULAN[new Date().getMonth()] + '</div><div class="nilai">' + pers + '%</div><div class="batang" role="progressbar" aria-label="Persentase KK lunas" aria-valuenow="' + pers + '" aria-valuemin="0" aria-valuemax="100"><span style="width:' + pers + '%"></span></div><div class="sub" style="margin-top:6px">' + lunas + ' dari ' + r.ditagihN + ' KK lunas · total tunggakan ' + rp(r.totalTunggakan) + '</div></div>' +
+      '<div class="kartu stat p-ungu"><div class="label"><i>' + ik('dompet') + '</i>Saldo kas RT</div><div class="nilai" data-rp data-hitung="' + r.saldoAkhir + '">0</div><div class="sub"><span class="masuk">+' + rpPendek(r.masukBulan) + '</span> · <span class="keluar">−' + rpPendek(r.keluarBulan) + '</span> bulan ini</div></div></div>' +
       '<div class="grid grid-2" style="align-items:start">' +
-      '<section class="kartu"><h2>Kas 6 bulan terakhir <a class="btn btn-garis btn-kecil" href="#/panel/kas">Detail</a></h2>' + grafikKas(6) + '</section>' +
+      '<section class="kartu"><h2>Kas 6 bulan terakhir <a class="btn btn-garis btn-kecil" href="#/panel/kas">Detail</a></h2>' + grafikKas(6, 'rt') + '</section>' +
       '<section class="kartu"><h2>Perlu diingatkan <span class="lencana bahaya">' + nunggak.length + ' KK</span></h2>' + (nunggak.length ? '<ul class="daftar stagger">' + nunggak.slice(0, 5).map(function (x) {
-        return '<li><span class="avatar aksen">' + e(inisial(x.k.kepala)) + '</span><div class="utama-baris"><b>' + e(x.k.kepala) + '</b><small>' + x.t.length + ' bulan · ' + rp(x.t.length * D.pengaturan.iuran) + '</small></div><a class="btn btn-wa btn-kecil" target="_blank" rel="noopener" href="' + linkPengingat(x.k) + '" aria-label="Kirim pengingat WA ke ' + e(x.k.kepala) + '">' + ik('wa') + 'Ingatkan</a></li>';
+        return '<li><span class="avatar aksen">' + e(inisial(x.k.kepala)) + '</span><div class="utama-baris"><b>' + e(x.k.kepala) + '</b><small>' + x.t.length + ' bulan · sisa ' + rp(x.sisa) + '</small></div><a class="btn btn-wa btn-kecil" target="_blank" rel="noopener" href="' + linkPengingat(x.k) + '" aria-label="Kirim pengingat WA ke ' + e(x.k.kepala) + '">' + ik('wa') + 'Ingatkan</a></li>';
       }).join('') + '</ul>' : kosong('Semua KK lunas. Mantap!', 'cek')) + '</section>' +
       '<section class="kartu"><h2>Agenda terdekat <a class="btn btn-garis btn-kecil" href="#/panel/info">Kelola</a></h2>' + (ag.length ? '<ul class="daftar stagger">' + ag.map(function (i) { var d = new Date(i.tgl + 'T00:00'); return '<li><div class="tgl-blok" aria-hidden="true"><b>' + d.getDate() + '</b><small>' + BULAN[d.getMonth()].slice(0, 3) + '</small></div><div class="utama-baris"><b>' + e(i.judul) + '</b><small>' + HARI[d.getDay()] + (i.jam ? ', ' + e(i.jam) : '') + (i.tempat ? ' · ' + e(i.tempat) : '') + '</small></div></li>'; }).join('') + '</ul>' : kosong('Belum ada agenda.', 'kalender')) + '</section>' +
       '<section class="kartu"><h2>Aksi cepat</h2><div class="grid" style="grid-template-columns:1fr 1fr;gap:10px">' +
@@ -1045,9 +1473,34 @@
   };
   HAL.ringkasPasca = pasangBagikan;
 
-  function grafikKas(n) {
-    var W = 600, H = 230, kiri = 46, bawah = 28, atas = 14, data = [], b = geserBulan(bulanKey(), -(n - 1));
-    for (var i = 0; i < n; i++) { var k = kasBulan(b); var akhir = new Date(+b.slice(0, 4), +b.slice(5), 0); data.push({ b: b, m: k.masuk, k: k.keluar, s: saldo(akhir.getFullYear() + '-' + String(akhir.getMonth() + 1).padStart(2, '0') + '-' + String(akhir.getDate()).padStart(2, '0')) }); b = geserBulan(b, 1); }
+  /* T7.6 (RW-1): Ringkasan RW keuangan — saldo kas RW, masuk/keluar
+     bulan ini, grafik kas RW 6 bulan, aksi cepat Catat kas RW.
+     Tanpa persen iuran dan tanpa daftar tunggakan (RW tidak punya
+     iuran dan tidak melihat keuangan RT). Halaman RW lama (kartu RT,
+     verifikasi) tetap di menu Halaman RW. */
+  HAL['ringkas-rw'] = function () {
+    /* T7.7: sumber hitung disamakan ke hitungRingkasan buku 'rw'
+       (sama dengan Laporan Kas Utama RW). Tanpa persen/tunggakan. */
+    var b = bulanKey(), r = hitungRingkasan('rw', b);
+    return kepalaHal('Ringkasan RW', namaRW() + ' · keuangan RW — hanya kas RW, tanpa iuran', '<a class="btn" href="#/panel/kas-rw/baru">' + ik('tambah') + 'Catat kas RW</a>') +
+      '<div class="grid grid-4 stagger" style="margin-bottom:16px"><div class="kartu stat"><div class="label"><i>' + ik('dompet') + '</i>Saldo kas RW</div><div class="nilai" data-rp data-hitung="' + r.saldoAkhir + '">0</div><div class="sub">Saldo akhir buku kas RW</div></div>' +
+      '<div class="kartu stat"><div class="label"><i>' + ik('unduh') + '</i>Masuk ' + BULAN[new Date().getMonth()] + '</div><div class="nilai masuk" data-rp data-hitung="' + r.masukBulan + '">0</div></div>' +
+      '<div class="kartu stat"><div class="label"><i class="aksen">' + ik('unggah') + '</i>Keluar ' + BULAN[new Date().getMonth()] + '</div><div class="nilai keluar" data-rp data-hitung="' + r.keluarBulan + '">0</div></div></div>' +
+      '<section class="kartu" style="margin-bottom:16px"><h2>Kas RW 6 bulan terakhir <a class="btn btn-garis btn-kecil" href="#/panel/kas-rw">Detail</a></h2>' + grafikKas(6, 'rw') + '</section>' +
+      '<div class="baris-aksi"><a class="btn" href="#/panel/kas-rw/baru">' + ik('tambah') + 'Catat kas RW</a><a class="btn btn-garis" href="#/panel/laporan-rw">' + ik('kas') + 'Laporan Kas Utama RW</a></div>';
+  };
+
+  /* T7.7: grafik membaca data dari hitungRingkasan (satu fungsi hitung
+     bersama Ringkasan + laporan): batang masuk/keluar per bulan tanpa
+     baris Saldo awal sebagai masuk (17B poin 7), garis = saldo akhir
+     bulan dari buku wilayah itu. Batang masuk memakai token
+     --grafik-masuk (style.css): terang --tema-utama, gelap
+     --utama-teks (SISTEM-DESAIN-V7 4C — hijau solid gelap 2,73:1
+     gagal ambang grafis). Token CSS dipilih supaya warna ikut mode
+     saat pengguna menekan tombol mode tanpa render ulang. */
+  function grafikKas(n, wilayah) {
+    var W = 600, H = 230, kiri = 46, bawah = 28, atas = 14;
+    var data = hitungRingkasan(wilayah, bulanKey(), n).grafik.map(function (g) { return { b: g.b, m: g.masuk, k: g.keluar, s: g.saldo }; });
     var maks = Math.max.apply(null, data.map(function (d) { return Math.max(d.m, d.k, d.s); }).concat([1]));
     var lang = Math.pow(10, Math.floor(Math.log10(maks))); maks = Math.ceil(maks / lang) * lang;
     var lebar = (W - kiri) / n, bw = Math.min(22, lebar / 4), y = function (v) { return atas + (H - atas - bawah) * (1 - v / maks); };
@@ -1056,14 +1509,14 @@
     var titik = [];
     data.forEach(function (d, i) {
       var cx = kiri + lebar * i + lebar / 2;
-      s += '<rect class="bar" style="animation-delay:' + i * 70 + 'ms" x="' + (cx - bw - 2) + '" y="' + y(d.m) + '" width="' + bw + '" height="' + (H - bawah - y(d.m)) + '" rx="4" fill="var(--tema-utama)"><title>Masuk ' + namaBulan(d.b) + ': ' + rp(d.m) + '</title></rect>';
+      s += '<rect class="bar" style="animation-delay:' + i * 70 + 'ms" x="' + (cx - bw - 2) + '" y="' + y(d.m) + '" width="' + bw + '" height="' + (H - bawah - y(d.m)) + '" rx="4" fill="var(--grafik-masuk)"><title>Masuk ' + namaBulan(d.b) + ': ' + rp(d.m) + '</title></rect>';
       s += '<rect class="bar" style="animation-delay:' + (i * 70 + 35) + 'ms" x="' + (cx + 2) + '" y="' + y(d.k) + '" width="' + bw + '" height="' + (H - bawah - y(d.k)) + '" rx="4" fill="var(--tema-aksen)"><title>Keluar ' + namaBulan(d.b) + ': ' + rp(d.k) + '</title></rect>';
       s += '<text x="' + cx + '" y="' + (H - 8) + '" text-anchor="middle">' + namaBulan(d.b, true).slice(0, 3) + '</text>';
       titik.push(cx + ',' + y(d.s));
     });
     s += '<polyline class="garis-saldo" points="' + titik.join(' ') + '" fill="none" stroke="var(--teks)" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>';
     titik.forEach(function (t, i) { var p = t.split(','); s += '<circle cx="' + p[0] + '" cy="' + p[1] + '" r="4" fill="var(--permukaan)" stroke="var(--teks)" stroke-width="2"><title>Saldo akhir ' + namaBulan(data[i].b) + ': ' + rp(data[i].s) + '</title></circle>'; });
-    return s + '</svg><div class="legenda"><span style="--c:var(--tema-utama)">Pemasukan</span><span style="--c:var(--tema-aksen)">Pengeluaran</span><span style="--c:var(--teks)">Saldo akhir bulan</span></div></div>';
+    return s + '</svg><div class="legenda"><span style="--c:var(--grafik-masuk)">Pemasukan</span><span style="--c:var(--tema-aksen)">Pengeluaran</span><span style="--c:var(--teks)">Saldo akhir bulan</span></div></div>';
   }
 
   // --- Warga
@@ -1082,9 +1535,12 @@
       return [k.kepala, k.noKK, k.alamat].concat(k.anggota.map(function (a) { return a.nama + ' ' + a.nik; })).join(' ').toLowerCase().indexOf(q) >= 0;
     }).sort(function (a, b) { return a.alamat.localeCompare(b.alamat, 'id', { numeric: true }); });
     $('#daftarWarga').innerHTML = hasil.length ? '<div class="kk-grid stagger">' + hasil.map(function (k) {
-      var t = tunggakan(k).length;
+      /* T7.3 RT-10: lencana menampilkan sisa Rp nyata (sisaKK), bukan
+         jumlah bulan x nominal sekarang. Lebih bayar tampil sebagai kredit. */
+      var t = tunggakan(k).length, sisa = sisaKK(k);
+      var lencanaIuran = sisa > 0 ? '<span class="lencana bahaya">Nunggak ' + t + ' bln · ' + rp(sisa) + '</span>' : sisa < 0 ? '<span class="lencana netral">Lebih bayar ' + rp(-sisa) + '</span>' : '';
       return '<button class="kartu kk-kartu" data-kk="' + k.id + '" aria-label="Detail KK ' + e(k.kepala) + '"><div class="atas-kk"><span class="avatar' + (k.status === 'kontrak' ? ' aksen' : '') + '">' + e(inisial(k.kepala)) + '</span><div class="utama-baris" style="min-width:0;flex:1"><b style="display:block">' + e(k.kepala) + '</b><small class="mono" style="color:var(--redup)">KK ' + e(k.noKK) + '</small></div></div>' +
-        '<div class="meta"><span class="lencana ' + (k.status === 'kontrak' ? 'aksen' : '') + '">' + (k.status === 'kontrak' ? 'Kontrak' : 'Tetap') + '</span><span class="lencana netral">' + k.anggota.length + ' jiwa</span>' + (t ? '<span class="lencana bahaya">Nunggak ' + t + ' bln</span>' : '') + '</div><div class="meta">' + ik('lokasi').replace('<svg', '<svg width="14" height="14" style="fill:none;stroke:currentColor;stroke-width:2"') + e(k.alamat) + '</div></button>';
+        '<div class="meta"><span class="lencana ' + (k.status === 'kontrak' ? 'aksen' : '') + '">' + (k.status === 'kontrak' ? 'Kontrak' : 'Tetap') + '</span><span class="lencana netral">' + k.anggota.length + ' jiwa</span>' + lencanaIuran + '</div><div class="meta">' + ik('lokasi').replace('<svg', '<svg width="14" height="14" style="fill:none;stroke:currentColor;stroke-width:2"') + e(k.alamat) + '</div></button>';
     }).join('') + '</div>' : kosong(q ? 'Tidak ada warga yang cocok dengan "' + e(saringWarga.q) + '".' : 'Belum ada data KK. Klik "Tambah KK" untuk mulai.', 'warga');
     stagger($('#daftarWarga'));
   }
@@ -1097,15 +1553,54 @@
     if (arg === 'baru') { history.replaceState(null, '', '#/panel/warga'); formKK(); }
   };
   function detailKK(id) {
-    var k = cariKK(id), t = tunggakan(k);
+    var k = cariKK(id); if (!k) return;
+    var t = tunggakan(k), sisa = sisaKK(k);
+    /* T7.3 RT-10: riwayat pembayaran KK ini dari model pembayaran v7
+       (aktif saja; yang dibatalkan tidak tampil sebagai pembayaran). */
+    var riwayat = pembayaranAktifV7(k.id, 'iuran').slice().sort(function (a, b) { return String(b.tgl).localeCompare(String(a.tgl)); });
+    var rincianAlokasi = function (p) {
+      var bagian = (p.alokasi || []).map(function (a) { return namaBulan(a.bulan, true) + ' ' + rp(a.jumlah); });
+      if ((Number(p.kredit) || 0) > 0) bagian.push('kredit ' + rp(p.kredit));
+      return bagian.join(' · ');
+    };
+    var riwayatHtml = '<h3 style="font-size:15px;margin:16px 0 8px">Riwayat pembayaran iuran</h3>' + (riwayat.length
+      ? '<ul class="riwayat-bayar">' + riwayat.map(function (p) {
+        return '<li><div class="baris-aksi" style="justify-content:space-between"><span><b>' + rp(p.jumlah) + '</b> · ' + tglPanjang(p.tgl) + '</span><button type="button" class="btn btn-hapus btn-kecil" data-batal-bayar="' + e(p.id) + '">Batalkan</button></div>' +
+          '<small style="color:var(--redup)">Alokasi: ' + e(rincianAlokasi(p)) + (p.ket ? ' · ' + e(p.ket) : '') + '</small></li>';
+      }).join('') + '</ul>'
+      : '<p style="color:var(--redup);font-size:14px;margin:0">Belum ada pembayaran tercatat untuk KK ini.</p>');
+    var lencanaIuran = sisa > 0
+      ? '<span class="lencana bahaya">Tunggakan ' + t.length + ' bln · sisa ' + rp(sisa) + '</span>'
+      : sisa < 0 ? '<span class="lencana netral">Lebih bayar ' + rp(-sisa) + '</span>' : '<span class="lencana">Iuran lancar</span>';
     modal('<div class="modal-kepala"><div><h2 id="modalJudul">' + e(k.kepala) + '</h2><p style="margin:4px 0 0;color:var(--redup)"><span class="mono">KK ' + e(k.noKK) + '</span> · ' + e(k.alamat) + '</p></div><button class="ikon-btn" data-tutup aria-label="Tutup">' + ik('tutup') + '</button></div>' +
-      '<div class="baris-aksi" style="margin-bottom:14px"><span class="lencana ' + (k.status === 'kontrak' ? 'aksen' : '') + '">' + (k.status === 'kontrak' ? 'Kontrak' : 'Tetap') + '</span><span class="lencana netral">' + k.anggota.length + ' jiwa</span>' + (t.length ? '<span class="lencana bahaya">Tunggakan ' + t.length + ' bln · ' + rp(t.length * D.pengaturan.iuran) + '</span>' : '<span class="lencana">Iuran lancar</span>') + '</div>' +
+      '<div class="baris-aksi" style="margin-bottom:14px"><span class="lencana ' + (k.status === 'kontrak' ? 'aksen' : '') + '">' + (k.status === 'kontrak' ? 'Kontrak' : 'Tetap') + '</span><span class="lencana netral">' + k.anggota.length + ' jiwa</span>' + lencanaIuran + '</div>' +
       '<div class="tabel-wadah"><table><thead><tr><th>Nama</th><th>Hubungan</th><th>NIK</th><th>L/P</th><th class="angka">Umur</th><th>Pekerjaan</th></tr></thead><tbody>' + k.anggota.map(function (a) { return '<tr><td><b>' + e(a.nama) + '</b></td><td>' + e(a.hubungan) + '</td><td class="mono">' + e(a.nik) + '</td><td>' + e(a.jk) + '</td><td class="angka">' + umur(a.tglLahir) + '</td><td>' + e(a.pekerjaan) + '</td></tr>'; }).join('') + '</tbody></table></div>' +
-      '<div class="modal-kaki"><button class="btn btn-hapus kiri" data-hapus>Hapus KK</button>' + (k.wa ? '<a class="btn btn-wa" target="_blank" rel="noopener" href="' + (t.length ? linkPengingat(k) : waLink(k.wa, 'Halo ' + hormat(k.anggota[0]) + ', ')) + '">' + ik('wa') + (t.length ? 'Ingatkan iuran' : 'Chat') + '</a>' : '') + '<button class="btn" data-ubah>' + ik('sunting') + 'Ubah</button></div>', function (m) {
+      riwayatHtml +
+      '<div class="modal-kaki"><button class="btn btn-hapus kiri" data-hapus>Hapus KK</button>' + (k.wa ? '<a class="btn btn-wa" target="_blank" rel="noopener" href="' + (sisa > 0 ? linkPengingat(k) : waLink(k.wa, 'Halo ' + hormat(k.anggota[0]) + ', ')) + '">' + ik('wa') + (sisa > 0 ? 'Ingatkan iuran' : 'Chat') + '</a>' : '') + '<button class="btn" data-ubah>' + ik('sunting') + 'Ubah</button></div>', function (m) {
       $('[data-ubah]', m).addEventListener('click', function () { tutupModal(function () { formKK(k); }); });
+      $$('[data-batal-bayar]', m).forEach(function (b) {
+        b.addEventListener('click', function () {
+          var p = (D.pembayaran || []).filter(function (x) { return x.id === b.dataset.batalBayar; })[0]; if (!p) return;
+          konfirmasi('Batalkan pembayaran ' + k.kepala + '?', 'Pembayaran ' + rp(p.jumlah) + ' tanggal ' + tglPanjang(p.tgl) + ' (' + rincianAlokasi(p) + ') dibatalkan. Baris kas terkait ikut batal dan sisa tunggakan kembali seperti sebelum pembayaran ini.', 'Batalkan pembayaran', function () {
+            var hasil = batalPembayaran(p.id);
+            if (!hasil.ok) { toast(hasil.pesan || 'Gagal membatalkan pembayaran', 'bahaya'); return; }
+            catatLog('batal_pembayaran', 'Batal pembayaran ' + rp(p.jumlah) + ' ' + p.tgl + ' — ' + k.kepala + ' (' + rincianAlokasi(p) + ')');
+            toast('Pembayaran ' + k.kepala + ' dibatalkan');
+            tutupModal(function () { render(); detailKK(id); });
+          });
+        });
+      });
       $('[data-hapus]', m).addEventListener('click', function () {
-        konfirmasi('Hapus KK ' + k.kepala + '?', 'Data anggota dan riwayat iurannya ikut terhapus. Transaksi kas tetap tersimpan.', 'Hapus', function () {
-          catatLog('hapus_kk', 'Hapus KK: ' + k.kepala + ' (' + k.alamat + ')');
+        /* PRD 9C: hapus KK membatalkan pembayaran + baris kas terkait
+           (menggantikan perilaku lama "kas tetap tersimpan"). */
+        var aktif = pembayaranAktifV7(k.id);
+        var totalAktif = aktif.reduce(function (s, p) { return s + (Number(p.jumlah) || 0); }, 0);
+        var akibat = aktif.length
+          ? 'Data anggota terhapus. ' + aktif.length + ' pembayaran (total ' + rp(totalAktif) + ') dan baris kas terkait ikut dibatalkan, saldo kas berkurang ' + rp(totalAktif) + '. Tindakan ini tidak bisa dibatalkan.'
+          : 'Data anggota dan riwayat iurannya ikut terhapus. Tindakan ini tidak bisa dibatalkan.';
+        konfirmasi('Hapus KK ' + k.kepala + '?', akibat, 'Hapus', function () {
+          aktif.map(function (p) { return p.id; }).forEach(function (pid) { batalPembayaran(pid); });
+          catatLog('hapus_kk', 'Hapus KK: ' + k.kepala + ' (' + k.alamat + ')' + (aktif.length ? ' · ' + aktif.length + ' pembayaran ' + rp(totalAktif) + ' ikut dibatalkan' : ''));
           D.kk = D.kk.filter(function (x) { return x !== k; }); Object.keys(D.iuran).forEach(function (b) { delete D.iuran[b][k.id]; }); simpan(); render(); toast('KK ' + k.kepala + ' dihapus');
         });
       });
@@ -1138,6 +1633,13 @@
       bid('fAlamat', 'Alamat / blok', '<input id="fAlamat" name="alamat" required value="' + e(k.alamat) + '" placeholder="Blok A No. 1">') +
       bid('fStatus', 'Status tinggal', '<select id="fStatus" name="status"><option value="tetap"' + (k.status === 'tetap' ? ' selected' : '') + '>Tetap</option><option value="kontrak"' + (k.status === 'kontrak' ? ' selected' : '') + '>Kontrak / kos</option></select>') +
       bid('fWA', 'No. WhatsApp', '<input id="fWA" name="wa" inputmode="tel" value="' + e(k.wa) + '" placeholder="0812…">') + '</div>' +
+      /* T7.3 RT-11: tunggakan awal per KK (model T7.2 bulanMulaiKK).
+         Kosong = perilaku lama (ditagih sejak bulan KK dibuat / bulan
+         mulai wilayah). Isi salah satu saja: bulan mulai ditagih, atau
+         jumlah bulan nunggak awal sebelum KK dibuat. */
+      '<h3 style="font-size:15px;margin:6px 0 10px">Tunggakan awal iuran (boleh kosong)</h3><div class="form-grid">' +
+      bid('fBulanMulai', 'Bulan mulai ditagih', '<input id="fBulanMulai" name="bulanMulai" type="month" value="' + e(k.bulanMulai || '') + '">', 'Boleh lebih awal dari tanggal KK dibuat bila sudah nunggak sebelum web dipakai.') +
+      bid('fNunggakAwal', 'Jumlah bulan nunggak awal', '<input id="fNunggakAwal" name="bulanNunggakAwal" type="number" min="0" step="1" inputmode="numeric" value="' + e(typeof k.bulanNunggakAwal === 'number' ? k.bulanNunggakAwal : '') + '" placeholder="0">', 'Alternatif bulan mulai: contoh 3 = nunggak 3 bulan sebelum KK dibuat.') + '</div>' +
       '<h3 style="font-size:15px;margin:6px 0 10px">Anggota keluarga</h3><div id="wadahAnggota">' + ang.map(barisAnggota).join('') + '</div>' +
       '<button type="button" class="btn btn-garis btn-kecil" id="tambahAnggota">' + ik('tambah') + 'Tambah anggota</button>' +
       '<p id="galatKK" role="alert" style="color:var(--bahaya);font-weight:600;margin:12px 0 0"></p>' +
@@ -1149,140 +1651,728 @@
         ev.preventDefault();
         var f = ev.target, galat = '';
         var anggota = $$('[data-anggota]', f).map(function (b) { var o = {}; $$('input,select', b).forEach(function (x) { o[x.name] = x.value.trim(); }); return o; }).filter(function (a) { return a.nama; });
+        var bulanMulaiIsi = f.bulanMulai.value.trim(), nunggakIsi = f.bulanNunggakAwal.value.trim();
         if (!f.alamat.value.trim()) galat = 'Alamat wajib diisi.';
         else if (!anggota.length) galat = 'Isi minimal nama kepala keluarga.';
         else if (f.noKK.value && !/^\d{16}$/.test(f.noKK.value)) galat = 'No. KK harus 16 angka.';
         else if (anggota.some(function (a) { return a.nik && !/^\d{16}$/.test(a.nik); })) galat = 'NIK harus 16 angka (atau kosongkan dulu).';
+        else if (bulanMulaiIsi && !/^\d{4}-(0[1-9]|1[0-2])$/.test(bulanMulaiIsi)) galat = 'Bulan mulai ditagih tidak valid.';
+        else if (nunggakIsi && !/^\d+$/.test(nunggakIsi)) galat = 'Jumlah bulan nunggak awal harus angka 0 atau lebih.';
         $('#galatKK', f).textContent = galat;
         if (galat) { var p = $('#galatKK', f); p.classList.remove('cap'); void p.offsetWidth; p.classList.add('cap'); return; }
         var data = { noKK: f.noKK.value.trim(), alamat: f.alamat.value.trim(), status: f.status.value, wa: f.wa.value.trim(), anggota: anggota, kepala: anggota[0].nama };
         if (baru) { data.id = idBaru('kk'); data.dibuat = hariIni(); D.kk.push(data); } else Object.assign(k, data);
+        var kkSimpan = baru ? data : k;
+        if (bulanMulaiIsi) kkSimpan.bulanMulai = bulanMulaiIsi; else delete kkSimpan.bulanMulai;
+        if (nunggakIsi && Number(nunggakIsi) > 0) kkSimpan.bulanNunggakAwal = Number(nunggakIsi); else delete kkSimpan.bulanNunggakAwal;
         catatLog(baru ? 'tambah_kk' : 'ubah_kk', (baru ? 'Tambah KK: ' : 'Ubah KK: ') + data.kepala + ' (' + data.alamat + ')');
         simpan(); tutupModal(); render(); toast(baru ? 'KK ' + data.kepala + ' ditambahkan' : 'Perubahan disimpan');
       });
     });
   }
 
-  // --- Iuran
+  // --- Iuran (T7.3: jalur tetap + bayar dinamis + rekap, model T7.2)
   var iuranBulan = bulanKey(), iuranSaring = 'semua', iuranTab = 'bulan', saringIuran = { q: '' };
-  HAL.iuran = function () {
-    return kepalaHal('Iuran bulanan', 'Rp' + Number(D.pengaturan.iuran).toLocaleString('id-ID') + ' per KK per bulan', '<div class="chip-grup" role="tablist" aria-label="Tampilan iuran"><button class="chip" role="tab" data-tab="bulan" aria-selected="' + (iuranTab === 'bulan') + '" aria-pressed="' + (iuranTab === 'bulan') + '">Per bulan</button><button class="chip" role="tab" data-tab="rekap" aria-selected="' + (iuranTab === 'rekap') + '" aria-pressed="' + (iuranTab === 'rekap') + '">Rekap</button></div>') +
+  var dinamisKK = '', dinamisJumlah = '', dinamisTgl = hariIni(), dinamisKet = '', dinamisPratinjau = null;
+  /* Status selalu berteks + sisa Rp (SISTEM-DESAIN-V7 4A: warna hanya
+     penguat). Lunas = token utama, Sebagian = token peringatan baru,
+     Belum = token bahaya. */
+  function lencanaIuran(r) {
+    if (r.status === 'lunas') return '<span class="lencana">' + ik('cek') + 'Lunas</span>';
+    if (r.status === 'sebagian') return '<span class="lencana sebagian">Sebagian · sisa ' + rp(r.sisa) + '</span>';
+    return '<span class="lencana bahaya">Belum · ' + rp(r.sisa) + '</span>';
+  }
+  function barisBulanKK(kk, bulan) {
+    return tagihanKK(kk, bulan).filter(function (r) { return r.bulan === bulan; })[0] || null;
+  }
+  function pembayaranBulan(kkId, bulan) {
+    return pembayaranAktifV7(kkId, 'iuran').filter(function (p) { return (p.alokasi || []).some(function (a) { return a.bulan === bulan; }); });
+  }
+  function tglBayarTerakhir(kkId) {
+    var t = '';
+    pembayaranAktifV7(kkId, 'iuran').forEach(function (p) { if (p.tgl > t) t = p.tgl; });
+    return t;
+  }
+  HAL.iuran = function (arg) {
+    if (arg === 'dinamis') iuranTab = 'dinamis';
+    var tab = [['bulan', 'Per bulan'], ['dinamis', 'Bayar dinamis'], ['rekap', 'Rekap']];
+    return kepalaHal('Iuran bulanan', rp(nominalBerlaku(bulanKey())) + ' per KK per bulan · ' + namaRT(), '<div class="chip-grup" role="tablist" aria-label="Tampilan iuran">' + tab.map(function (t) { return '<button class="chip" role="tab" data-tab="' + t[0] + '" aria-selected="' + (iuranTab === t[0]) + '" aria-pressed="' + (iuranTab === t[0]) + '">' + t[1] + '</button>'; }).join('') + '</div>') +
       '<div class="alat"><div class="cari">' + ik('cari') + '<label class="sr" for="cariIuran">Cari iuran</label><input id="cariIuran" type="search" placeholder="Cari nama kepala KK…" value="' + e(saringIuran.q) + '"></div></div>' +
       '<div id="isiIuran"></div>';
   };
   function gambarIuran() {
     var w = $('#isiIuran'); if (!w) return;
     if (iuranTab === 'rekap') return gambarRekap(w);
-    var b = iuranBulan, lunas = D.kk.filter(function (k) { return sudahBayar(b, k.id); }), pers = D.kk.length ? Math.round(lunas.length / D.kk.length * 100) : 0;
-    var daftar = saringDaftarIuran(D.kk.filter(function (k) { var l = sudahBayar(b, k.id); return iuranSaring === 'semua' || (iuranSaring === 'lunas' ? l : !l); }), saringIuran.q).sort(function (a, c) { return a.alamat.localeCompare(c.alamat, 'id', { numeric: true }); });
+    if (iuranTab === 'dinamis') return gambarDinamis(w);
+    /* RT-2 jalur tetap: status + sisa per (KK, bulan) dari tagihanKK.
+       KK yang belum ditagih bulan itu tidak tampil di bulan itu. */
+    var b = iuranBulan;
+    var semuaBaris = D.kk.map(function (k) { return { k: k, r: barisBulanKK(k, b) }; }).filter(function (x) { return !!x.r; });
+    var lunasN = semuaBaris.filter(function (x) { return x.r.status === 'lunas'; }).length;
+    var pers = semuaBaris.length ? Math.round(lunasN / semuaBaris.length * 100) : 0;
+    var totalTagihan = semuaBaris.reduce(function (s, x) { return s + x.r.nominal; }, 0);
+    var idCocok = {};
+    saringDaftarIuran(D.kk, saringIuran.q).forEach(function (k) { idCocok[k.id] = true; });
+    var daftar = semuaBaris.filter(function (x) {
+      return idCocok[x.k.id] && (iuranSaring === 'semua' || x.r.status === iuranSaring);
+    }).sort(function (a, c) { return a.k.alamat.localeCompare(c.k.alamat, 'id', { numeric: true }); });
     w.innerHTML = '<div class="kartu" style="margin-bottom:16px"><div class="ringkas-iuran"><div class="cincin" style="--p:' + pers + '" data-label="' + pers + '%" role="img" aria-label="' + pers + ' persen lunas"></div><div style="flex:1;min-width:180px">' +
       '<div class="bulan-nav"><button class="btn btn-garis btn-ikon" data-geser="-1" aria-label="Bulan sebelumnya">' + ik('kiri') + '</button><b aria-live="polite">' + namaBulan(b) + '</b><button class="btn btn-garis btn-ikon" data-geser="1" aria-label="Bulan berikutnya"' + (b >= bulanKey() ? ' disabled' : '') + '>' + ik('kanan') + '</button></div>' +
-      '<p style="margin:10px 0 0;color:var(--redup)">Terkumpul <b style="color:var(--teks)">' + rp(lunas.length * D.pengaturan.iuran) + '</b> dari ' + rp(D.kk.length * D.pengaturan.iuran) + ' · ' + lunas.length + '/' + D.kk.length + ' KK</p></div>' +
+      '<p style="margin:10px 0 0;color:var(--redup)">Terkumpul <b style="color:var(--teks)">' + rp(terkumpulPerBulan(b)) + '</b> dari ' + rp(totalTagihan) + ' · ' + lunasN + '/' + semuaBaris.length + ' KK lunas · nominal bulan ini ' + rp(nominalBerlaku(b)) + '</p></div>' +
       '<div class="baris-aksi"><button class="btn btn-garis" id="salinRekapWA">' + ik('bagikan') + 'Salin daftar belum bayar</button></div></div></div>' +
-      '<div class="alat"><div class="chip-grup" role="group" aria-label="Saring status bayar">' + [['semua', 'Semua'], ['belum', 'Belum bayar'], ['lunas', 'Lunas']].map(function (s) { return '<button class="chip" data-saring="' + s[0] + '" aria-pressed="' + (iuranSaring === s[0]) + '">' + s[1] + '</button>'; }).join('') + '</div></div>' +
-      '<div class="kartu" style="padding:6px 18px">' + (daftar.length ? '<ul class="daftar stagger">' + daftar.map(function (k) {
-        var l = sudahBayar(b, k.id), t = tunggakan(k);
-        return '<li><span class="avatar' + (l ? '' : ' aksen') + '">' + e(inisial(k.kepala)) + '</span><div class="utama-baris"><b>' + e(k.kepala) + '</b><small>' + e(k.alamat) + (l ? ' · dibayar ' + tglPanjang(D.iuran[b][k.id]) : t.length > 1 ? ' · <span class="keluar">nunggak ' + t.length + ' bln</span>' : '') + '</small></div>' +
+      '<div class="alat"><div class="chip-grup" role="group" aria-label="Saring status bayar">' + [['semua', 'Semua'], ['belum', 'Belum'], ['sebagian', 'Sebagian'], ['lunas', 'Lunas']].map(function (s) { return '<button class="chip" data-saring="' + s[0] + '" aria-pressed="' + (iuranSaring === s[0]) + '">' + s[1] + '</button>'; }).join('') + '</div></div>' +
+      '<div class="kartu" style="padding:6px 18px">' + (daftar.length ? '<ul class="daftar stagger">' + daftar.map(function (x) {
+        var k = x.k, r = x.r, l = r.status === 'lunas';
+        var tglLunas = (D.iuran[b] && D.iuran[b][k.id]) || tglBayarTerakhir(k.id);
+        return '<li><span class="avatar' + (l ? '' : ' aksen') + '">' + e(inisial(k.kepala)) + '</span><div class="utama-baris"><b>' + e(k.kepala) + '</b><small>' + e(k.alamat) + (l && tglLunas ? ' · dibayar ' + tglPanjang(tglLunas) : r.terbayar > 0 ? ' · sudah dibayar ' + rp(r.terbayar) : '') + '</small></div>' + lencanaIuran(r) +
           (!l && k.wa ? '<a class="btn btn-wa btn-kecil btn-ikon" target="_blank" rel="noopener" href="' + linkPengingat(k) + '" aria-label="Kirim pengingat WA ke ' + e(k.kepala) + '" title="Kirim pengingat WA">' + ik('wa') + '</a>' : '') +
-          '<button class="btn btn-garis btn-kecil tombol-lunas" data-lunas="' + k.id + '" aria-pressed="' + l + '" aria-label="' + (l ? 'Batalkan lunas ' : 'Tandai lunas ') + e(k.kepala) + '">' + (l ? ik('cek') + 'Lunas' : 'Tandai lunas') + '</button></li>';
-      }).join('') + '</ul>' : kosong(saringIuran.q ? 'Tidak ada KK yang cocok dengan "' + e(saringIuran.q) + '".' : iuranSaring === 'belum' ? 'Semua KK sudah bayar bulan ini.' : 'Tidak ada data.', 'cek')) + '</div>';
+          (l
+            ? '<button class="btn btn-garis btn-kecil tombol-lunas" data-batal-lunas="' + k.id + '" aria-pressed="true" aria-label="Batalkan lunas ' + e(k.kepala) + ' ' + namaBulan(b) + '">' + ik('cek') + 'Lunas · Batalkan</button>'
+            : '<button class="btn btn-garis btn-kecil tombol-lunas" data-lunas="' + k.id + '" aria-pressed="false" aria-label="Catat lunas ' + e(k.kepala) + ' ' + namaBulan(b) + ' sebesar ' + rp(r.sisa) + '">Lunas ' + rp(r.sisa) + '</button>') + '</li>';
+      }).join('') + '</ul>' : kosong(saringIuran.q ? 'Tidak ada KK yang cocok dengan "' + e(saringIuran.q) + '".' : iuranSaring === 'belum' ? 'Tidak ada KK berstatus Belum bulan ini.' : iuranSaring === 'sebagian' ? 'Tidak ada KK berstatus Sebagian bulan ini.' : iuranSaring === 'lunas' ? 'Belum ada KK lunas bulan ini.' : 'Tidak ada KK yang ditagih bulan ini.', 'cek')) + '</div>';
+    stagger(w);
+  }
+  /* RT-3 Bayar dinamis (layar emas): rincian tagihan + pratinjau alokasi
+     wajib sebelum simpan. Rincian dan pratinjau berupa daftar bertumpuk
+     per bulan (bukan tabel lebar) supaya di 320px tidak geser samping;
+     Status+Sisa digabung dalam satu lencana per baris. */
+  function htmlBarisTagihan(r, dariBayaran) {
+    return '<div class="baris-tagihan"><span class="bt-bulan">' + namaBulan(r.bulan) + '</span><span class="bt-angka">' + (dariBayaran != null ? rp(dariBayaran) : (r.sisa > 0 ? rp(r.sisa) : '—')) + '</span>' +
+      '<span class="bt-rinci"><span>Tagihan <b>' + rp(r.nominal) + '</b></span><span>Sudah dibayar <b>' + rp(r.terbayar) + '</b></span>' + lencanaIuran(r) + '</span></div>';
+  }
+  function htmlPratinjauDinamis(kk, jumlah, tgl, hasil) {
+    var allocPerBulan = {};
+    hasil.alokasi.forEach(function (a) { allocPerBulan[a.bulan] = a.jumlah; });
+    var pertamaDialokasi = hasil.alokasi.length ? hasil.alokasi[0].bulan : '';
+    var baris = hasil.sesudah.map(function (r) {
+      var dari = allocPerBulan[r.bulan] || 0;
+      return '<div class="baris-tagihan"><span class="bt-bulan">' + namaBulan(r.bulan) + (r.bulan === pertamaDialokasi ? ' (tertua)' : '') + '</span><span class="bt-angka">' + rp(dari) + '</span>' +
+        '<span class="bt-rinci"><span>Dari bayaran ini <b>' + rp(dari) + '</b></span>' + lencanaIuran(r) + '</span></div>';
+    }).join('');
+    return '<div class="pratinjau-alokasi"><h3>Pratinjau alokasi untuk ' + e(kk.kepala) + ' — periksa dulu sebelum simpan</h3>' +
+      '<p>Uang <b>' + rp(jumlah) + '</b> dipakai ke bulan tertua dulu. Tanggal bayar: <b>' + tglPanjang(tgl) + '</b>.</p>' + baris +
+      '<p style="margin-top:10px">Sisa sesudah bayar: <b>' + rp(hasil.sisaSesudah) + '</b>.' +
+      (hasil.lebihBayar > 0 ? ' Kelebihan <b>' + rp(hasil.lebihBayar) + '</b> menjadi kredit untuk bulan berikutnya.' : '') +
+      ' Kas RT hanya bertambah <b>' + rp(jumlah) + '</b> (uang yang benar-benar diterima), tercatat 1 baris masuk tanggal ' + tglPanjang(tgl) + '.</p></div>';
+  }
+  function gambarDinamis(w) {
+    var kk = dinamisKK ? cariKK(dinamisKK) : null;
+    var urutKK = D.kk.slice().sort(function (a, c) { return a.alamat.localeCompare(c.alamat, 'id', { numeric: true }); });
+    var rincian = '';
+    if (kk) {
+      var rows = tagihanKK(kk), sisa = sisaKK(kk);
+      var totalSisaTeks = sisa > 0
+        ? 'Total sisa tunggakan <b>' + rp(sisa) + '</b> (' + rows.filter(function (r) { return r.sisa > 0; }).length + ' bulan)'
+        : sisa < 0 ? 'Lebih bayar (kredit) <b>' + rp(-sisa) + '</b> untuk bulan berikutnya' : 'Tidak ada tunggakan';
+      rincian = '<h3 style="font-size:15px;margin:14px 0 4px">Rincian tagihan ' + e(kk.kepala) + '</h3><p style="color:var(--redup);font-size:14px;margin:0 0 6px">' + totalSisaTeks + '</p>' +
+        (rows.length ? rows.map(function (r) { return htmlBarisTagihan(r); }).join('') : '<p style="color:var(--redup)">KK ini belum punya bulan tagihan.</p>');
+    } else {
+      rincian = '<p style="color:var(--redup);font-size:14px;margin:14px 0 0">Pilih keluarga dulu untuk melihat rincian tagihannya.</p>';
+    }
+    var pratinjau = '';
+    if (kk && dinamisPratinjau && dinamisPratinjau.kkId === kk.id) {
+      pratinjau = htmlPratinjauDinamis(kk, dinamisPratinjau.jumlah, dinamisPratinjau.tgl, alokasiPembayaran(kk, dinamisPratinjau.jumlah, bulanKey()));
+    }
+    w.innerHTML = '<div class="kartu"><p style="color:var(--redup);font-size:14px;margin:0 0 14px">Untuk warga menunggak, cicil, atau bayar sebagian. Uang dipakai ke bulan tertua dulu. Pratinjau alokasi wajib diperiksa sebelum simpan.</p>' +
+      '<div class="form-grid">' +
+      bid('dinamisKK', 'Keluarga', '<select id="dinamisKK"><option value="">— Pilih keluarga —</option>' + urutKK.map(function (k) { return '<option value="' + e(k.id) + '"' + (k.id === dinamisKK ? ' selected' : '') + '>' + e(k.kepala) + ' — ' + e(k.alamat) + '</option>'; }).join('') + '</select>') +
+      bid('dinamisTgl', 'Tanggal bayar', '<input id="dinamisTgl" type="date" value="' + e(dinamisTgl) + '">', '<span id="dinamisTglTampil">' + tglPanjang(dinamisTgl) + '</span> · boleh mundur (catat susulan), tidak boleh masa depan') +
+      bid('dinamisJumlah', 'Jumlah uang diterima (Rp)', '<input id="dinamisJumlah" inputmode="numeric" value="' + e(dinamisJumlah) + '" placeholder="35.000">') +
+      bid('dinamisKet', 'Keterangan (boleh kosong)', '<input id="dinamisKet" value="' + e(dinamisKet) + '" placeholder="mis. Bayar tunai ke bendahara">') + '</div>' +
+      '<div id="dinamisRincian">' + rincian + '</div>' +
+      '<p id="dinamisGalat" role="alert" style="color:var(--bahaya);font-weight:700;margin:10px 0 0"></p>' +
+      '<div id="dinamisPratinjau">' + pratinjau + '</div>' +
+      '<div class="baris-aksi" style="margin-top:14px"><button type="button" class="btn btn-garis" id="btnPratinjau">Lihat pratinjau alokasi</button><button type="button" class="btn" id="btnSimpanDinamis"' + (pratinjau ? '' : ' disabled') + '>' + ik('cek') + 'Simpan pembayaran</button></div>' +
+      '<p style="color:var(--redup);font-size:13px;margin:10px 0 0">Tombol simpan aktif sesudah pratinjau tampil. Mengubah keluarga, jumlah, tanggal, atau keterangan mewajibkan pratinjau ulang.</p></div>';
     stagger(w);
   }
   function gambarRekap(w) {
+    /* RT-5: sel berisi status + sisa per bulan (bukan hanya centang),
+       kolom sisa total dari sisaKK, baris total terkumpul dari
+       terkumpulPerBulan (pembayaran nyata per bulan tagihan). */
     var bln = bulanTagihan().slice(-6);
     var kkTampil = saringDaftarIuran(D.kk, saringIuran.q);
-    w.innerHTML = '<div class="alat"><p style="margin:0;color:var(--redup);flex:1">Rekap ' + bln.length + ' bulan terakhir. ✓ = lunas.</p><button class="btn btn-garis" data-csv="iuran">' + ik('unduh') + 'Ekspor CSV</button></div>' +
-      (kkTampil.length ? '<div class="tabel-wadah"><table><thead><tr><th>Kepala keluarga</th>' + bln.map(function (b) { return '<th class="angka">' + namaBulan(b, true) + '</th>'; }).join('') + '<th class="angka">Tunggakan</th></tr></thead><tbody>' +
-      kkTampil.map(function (k) { var t = tunggakan(k); return '<tr><td><b>' + e(k.kepala) + '</b><br><small style="color:var(--redup)">' + e(k.alamat) + '</small></td>' + bln.map(function (b) { var l = sudahBayar(b, k.id); return '<td class="' + (l ? 'sel-lunas' : 'sel-belum') + '"><span aria-hidden="true">' + (l ? '✓' : '–') + '</span><span class="sr">' + (l ? 'lunas' : 'belum') + '</span></td>'; }).join('') + '<td class="angka ' + (t.length ? 'keluar' : '') + '">' + (t.length ? rp(t.length * D.pengaturan.iuran) : '–') + '</td></tr>'; }).join('') +
-      '</tbody><tfoot><tr><th>Terkumpul</th>' + bln.map(function (b) { return '<th class="angka">' + rpPendek(D.kk.filter(function (k) { return sudahBayar(b, k.id); }).length * D.pengaturan.iuran) + '</th>'; }).join('') + '<th></th></tr></tfoot></table></div>' : kosong(saringIuran.q ? 'Tidak ada KK yang cocok dengan "' + e(saringIuran.q) + '".' : 'Tidak ada data.', 'cek'));
+    w.innerHTML = '<div class="alat"><p style="margin:0;color:var(--redup);flex:1">Rekap ' + bln.length + ' bulan terakhir. Tiap bulan berisi status dan sisa.</p><button class="btn btn-garis" data-csv="iuran">' + ik('unduh') + 'Ekspor CSV</button></div>' +
+      (kkTampil.length ? '<div class="tabel-wadah"><table><thead><tr><th>Kepala keluarga</th>' + bln.map(function (b) { return '<th>' + namaBulan(b, true) + '</th>'; }).join('') + '<th class="angka">Sisa total</th></tr></thead><tbody>' +
+      kkTampil.map(function (k) {
+        var sisa = Math.max(sisaKK(k), 0);
+        return '<tr><td><b>' + e(k.kepala) + '</b><br><small style="color:var(--redup)">' + e(k.alamat) + '</small></td>' + bln.map(function (b) {
+          var r = barisBulanKK(k, b);
+          return r ? '<td class="sel-' + r.status + '">' + lencanaIuran(r) + '</td>' : '<td><span class="lencana netral">Belum ditagih</span></td>';
+        }).join('') + '<td class="angka ' + (sisa ? 'keluar' : '') + '">' + (sisa ? '<b>' + rp(sisa) + '</b>' : '–') + '</td></tr>';
+      }).join('') +
+      '</tbody><tfoot><tr><th>Total terkumpul</th>' + bln.map(function (b) { return '<th class="angka">' + rp(terkumpulPerBulan(b)) + '</th>'; }).join('') + '<th class="angka">' + rp(totalTunggakan()) + '</th></tr></tfoot></table></div>' : kosong(saringIuran.q ? 'Tidak ada KK yang cocok dengan "' + e(saringIuran.q) + '".' : 'Tidak ada data.', 'cek'));
   }
-  HAL.iuranPasca = function () {
+  HAL.iuranPasca = function (arg) {
+    if (arg === 'dinamis') iuranTab = 'dinamis';
     gambarIuran();
     $('#cariIuran').addEventListener('input', function () { saringIuran.q = this.value; gambarIuran(); });
     $$('[data-tab]').forEach(function (t) { t.addEventListener('click', function () { iuranTab = t.dataset.tab; $$('[data-tab]').forEach(function (x) { x.setAttribute('aria-selected', x === t); x.setAttribute('aria-pressed', x === t); }); gambarIuran(); }); });
-    $('#isiIuran').addEventListener('click', function (ev) {
-      var g = ev.target.closest('[data-geser]'), s = ev.target.closest('[data-saring]'), l = ev.target.closest('[data-lunas]');
+    var isi = $('#isiIuran');
+    var batalkanPratinjau = function () {
+      dinamisPratinjau = null;
+      var pv = $('#dinamisPratinjau'); if (pv) pv.innerHTML = '';
+      var sb = $('#btnSimpanDinamis'); if (sb) sb.disabled = true;
+    };
+    isi.addEventListener('change', function (ev) {
+      if (ev.target.id === 'dinamisKK') { dinamisKK = ev.target.value; dinamisPratinjau = null; gambarIuran(); var sel = $('#dinamisKK'); if (sel) sel.focus(); }
+      if (ev.target.id === 'dinamisTgl') {
+        dinamisTgl = ev.target.value; batalkanPratinjau();
+        var tampil = $('#dinamisTglTampil'); if (tampil) tampil.textContent = tglPanjang(dinamisTgl);
+      }
+    });
+    isi.addEventListener('input', function (ev) {
+      if (ev.target.id === 'dinamisJumlah') { dinamisJumlah = ev.target.value; batalkanPratinjau(); }
+      if (ev.target.id === 'dinamisKet') { dinamisKet = ev.target.value; batalkanPratinjau(); }
+    });
+    isi.addEventListener('click', function (ev) {
+      var g = ev.target.closest('[data-geser]'), s = ev.target.closest('[data-saring]'), l = ev.target.closest('[data-lunas]'), bl = ev.target.closest('[data-batal-lunas]');
       if (g) { iuranBulan = geserBulan(iuranBulan, +g.dataset.geser); gambarIuran(); }
       if (s) { iuranSaring = s.dataset.saring; gambarIuran(); }
       if (ev.target.closest('#salinRekapWA')) salinBelumBayar();
       if (l) {
-        var id = l.dataset.lunas, jadi = !sudahBayar(iuranBulan, id), k = cariKK(id);
-        setLunas(iuranBulan, id, jadi); gambarIuran();
-        /* setLunas ikut menambah/menghapus baris kas otomatis — yang dicatat
-           di sini hanya aksi iurannya. */
-        catatLog(jadi ? 'tambah_iuran' : 'hapus_iuran', (jadi ? 'Iuran lunas ' : 'Batal lunas ') + namaBulan(iuranBulan) + ' — ' + k.kepala);
-        var tb = $('[data-lunas="' + id + '"]'); if (tb) { tb.classList.add('cap'); tb.focus(); }
-        toast(jadi ? k.kepala + ' lunas ' + namaBulan(iuranBulan) + ' · masuk kas' : 'Status lunas ' + k.kepala + ' dibatalkan');
+        /* RT-2: tombol Lunas membuat 1 pembayaran sebesar sisa bulan itu
+           (bulanTujuan), tanggal hari ini. */
+        var idL = l.dataset.lunas, kL = cariKK(idL), rL = kL && barisBulanKK(kL, iuranBulan);
+        if (!rL || rL.sisa <= 0) return;
+        var hasilL = buatPembayaranIuran(idL, rL.sisa, hariIni(), '', iuranBulan);
+        if (!hasilL.ok) { toast(hasilL.pesan || 'Gagal mencatat lunas', 'bahaya'); return; }
+        catatLog('tambah_iuran', 'Iuran lunas ' + namaBulan(iuranBulan) + ' — ' + kL.kepala + ' (' + rp(rL.sisa) + ')');
+        gambarIuran();
+        var tb = $('[data-batal-lunas="' + idL + '"]'); if (tb) { tb.classList.add('cap'); tb.focus(); }
+        toast(kL.kepala + ' lunas ' + namaBulan(iuranBulan) + ' · masuk kas ' + rp(rL.sisa));
+      }
+      if (bl) {
+        /* Batal lewat konfirmasi yang menyebut nama KK + bulan + jumlah
+           alokasi bulan itu, lalu batalAlokasiBulan per pembayaran
+           beralokasi bulan itu (T7.9, PRD 7A-5): hanya alokasi bulan
+           yang diklik yang dibatalkan, bulan lain dari pembayaran
+           dinamis yang sama tetap utuh dan baris kas hanya berkurang
+           sebesar alokasi bulan itu. */
+        var idB = bl.dataset.batalLunas, kB = cariKK(idB);
+        var bayarBulan = pembayaranBulan(idB, iuranBulan);
+        var alokasiBulan = bayarBulan.reduce(function (s2, p) { return s2 + (p.alokasi || []).filter(function (a) { return a.bulan === iuranBulan; }).reduce(function (s3, a) { return s3 + (Number(a.jumlah) || 0); }, 0); }, 0);
+        var totalBayar = bayarBulan.reduce(function (s2, p) { return s2 + (Number(p.jumlah) || 0); }, 0);
+        var catatanDinamis = totalBayar !== alokasiBulan ? ' Pembayaran ini juga menjangkau bulan lain — hanya alokasi bulan ini yang dibatalkan, bulan lain tetap seperti semula, dan baris kas hanya berkurang ' + rp(alokasiBulan) + '.' : ' Baris kas terkait ikut dibatalkan.';
+        konfirmasi('Batalkan lunas ' + kB.kepala + ' ' + namaBulan(iuranBulan) + '?', 'Pembayaran ' + kB.kepala + ' bulan ' + namaBulan(iuranBulan) + ' sebesar ' + rp(alokasiBulan) + ' dibatalkan. Status bulan itu kembali Belum/Sebagian.' + catatanDinamis, 'Batalkan', function () {
+          bayarBulan.map(function (p) { return p.id; }).forEach(function (pid) { batalAlokasiBulan(pid, iuranBulan); });
+          catatLog('hapus_iuran', 'Batal lunas ' + namaBulan(iuranBulan) + ' — ' + kB.kepala + ' (' + rp(alokasiBulan) + ')');
+          gambarIuran();
+          toast('Status lunas ' + kB.kepala + ' ' + namaBulan(iuranBulan) + ' dibatalkan');
+        });
+      }
+      if (ev.target.closest('#btnPratinjau')) {
+        var galat = $('#dinamisGalat'), kkD = dinamisKK ? cariKK(dinamisKK) : null;
+        var jumlah = Number(String(dinamisJumlah).replace(/\D/g, '')) || 0;
+        var pesanGalat = !kkD ? 'Pilih keluarga dulu.' : jumlah <= 0 ? 'Isi jumlah uang diterima lebih dari 0.' : !tglValidV7(dinamisTgl) ? 'Tanggal bayar tidak valid.' : dinamisTgl > hariIni() ? 'Tanggal bayar tidak boleh di masa depan.' : '';
+        if (galat) galat.textContent = pesanGalat;
+        if (pesanGalat) { batalkanPratinjau(); return; }
+        dinamisPratinjau = { kkId: kkD.id, jumlah: jumlah, tgl: dinamisTgl, ket: dinamisKet };
+        var pv2 = $('#dinamisPratinjau');
+        if (pv2) pv2.innerHTML = htmlPratinjauDinamis(kkD, jumlah, dinamisTgl, alokasiPembayaran(kkD, jumlah, bulanKey()));
+        var sb2 = $('#btnSimpanDinamis'); if (sb2) { sb2.disabled = false; sb2.focus(); }
+      }
+      if (ev.target.closest('#btnSimpanDinamis')) {
+        if (!dinamisPratinjau) return;
+        var p = dinamisPratinjau, kkS = cariKK(p.kkId);
+        var hasilS = buatPembayaranIuran(p.kkId, p.jumlah, p.tgl, p.ket);
+        if (!hasilS.ok) { toast(hasilS.pesan || 'Gagal menyimpan pembayaran', 'bahaya'); return; }
+        var sisaSesudah = Math.max(sisaKK(kkS), 0);
+        catatLog('tambah_iuran', 'Bayar dinamis ' + rp(p.jumlah) + ' ' + p.tgl + ' — ' + kkS.kepala + ' (sisa sesudah ' + rp(sisaSesudah) + ')');
+        toast('Pembayaran ' + kkS.kepala + ' ' + rp(p.jumlah) + ' tersimpan · sisa ' + rp(sisaSesudah));
+        dinamisJumlah = ''; dinamisKet = ''; dinamisPratinjau = null;
+        gambarIuran();
       }
     });
   };
   function teksPengingat(k) {
-    var t = tunggakan(k), kep = k.anggota[0] || { nama: k.kepala };
-    return 'Assalamualaikum ' + hormat(kep) + ' 🙏\n\nIzin mengingatkan iuran warga *' + namaRT() + '*:\n' + t.map(function (b) { return '• ' + namaBulan(b) + ' — ' + rp(D.pengaturan.iuran); }).join('\n') +
-      '\n\n*Total: ' + rp(t.length * D.pengaturan.iuran) + '*\n\nPembayaran: ' + D.pengaturan.caraBayar + '\n\nAbaikan pesan ini bila sudah membayar. Terima kasih atas partisipasinya.\n— Bendahara ' + namaRT();
+    /* Teks WA dari sisa nyata per bulan (tagihanKK/sisaKK), bukan
+       bulan x nominal sekarang. */
+    var rows = tagihanKK(k).filter(function (r) { return r.sisa > 0; });
+    var kep = k.anggota[0] || { nama: k.kepala };
+    return 'Assalamualaikum ' + hormat(kep) + ' 🙏\n\nIzin mengingatkan iuran warga *' + namaRT() + '*:\n' + rows.map(function (r) { return '• ' + namaBulan(r.bulan) + ' — sisa ' + rp(r.sisa) + (r.status === 'sebagian' ? ' (sebagian, sudah dibayar ' + rp(r.terbayar) + ')' : ''); }).join('\n') +
+      '\n\n*Total sisa: ' + rp(Math.max(sisaKK(k), 0)) + '*\n\nPembayaran: ' + D.pengaturan.caraBayar + '\n\nAbaikan pesan ini bila sudah membayar. Terima kasih atas partisipasinya.\n— Bendahara ' + namaRT();
   }
   function linkPengingat(k) { return waLink(k.wa, teksPengingat(k)); }
   function salinBelumBayar() {
-    var b = iuranBulan, belum = D.kk.filter(function (k) { return !sudahBayar(b, k.id); });
-    var teks = '*Iuran ' + namaRT() + ' — ' + namaBulan(b) + '*\nYang belum tercatat bayar (' + belum.length + ' KK):\n' + belum.map(function (k, i) { return (i + 1) + '. ' + k.kepala + ' (' + k.alamat + ')'; }).join('\n') + '\n\nIuran ' + rp(D.pengaturan.iuran) + '. ' + D.pengaturan.caraBayar + '\nTerima kasih 🙏';
+    var b = iuranBulan;
+    var belum = D.kk.map(function (k) { return { k: k, r: barisBulanKK(k, b) }; }).filter(function (x) { return x.r && x.r.sisa > 0; });
+    var teks = '*Iuran ' + namaRT() + ' — ' + namaBulan(b) + '*\nYang belum lunas (' + belum.length + ' KK):\n' + belum.map(function (x, i) { return (i + 1) + '. ' + x.k.kepala + ' (' + x.k.alamat + ') — sisa ' + rp(x.r.sisa); }).join('\n') + '\n\nIuran ' + namaBulan(b) + ' ' + rp(nominalBerlaku(b)) + '. ' + D.pengaturan.caraBayar + '\nTerima kasih 🙏';
     salin(teks, 'Daftar disalin. Tempel di grup WA warga.');
   }
 
+  // --- Report Tunggakan (RT-4, menu sendiri per Q2 terkunci)
+  var saringTunggakan = { q: '' };
+  HAL.tunggakan = function () {
+    return kepalaHal('Report Tunggakan', namaRT() + ' · daftar KK yang masih punya sisa iuran, urut sisa terbesar', '<button class="btn btn-garis" data-csv="iuran">' + ik('unduh') + 'Ekspor CSV iuran</button>') +
+      '<div class="alat"><div class="cari">' + ik('cari') + '<label class="sr" for="cariTunggakan">Cari tunggakan</label><input id="cariTunggakan" type="search" placeholder="Cari nama kepala KK…" value="' + e(saringTunggakan.q) + '"></div></div>' +
+      '<div id="isiTunggakan"></div>';
+  };
+  function gambarTunggakan() {
+    var w = $('#isiTunggakan'); if (!w) return;
+    var daftar = saringDaftarIuran(D.kk, saringTunggakan.q).map(function (k) {
+      var rows = tagihanKK(k);
+      return {
+        k: k, rows: rows, sisa: Math.max(sisaKK(k), 0),
+        tagihan: rows.reduce(function (s, r) { return s + r.nominal; }, 0),
+        terbayar: rows.reduce(function (s, r) { return s + r.terbayar; }, 0)
+      };
+    }).filter(function (x) { return x.sisa > 0; }).sort(function (a, c) { return c.sisa - a.sisa; });
+    if (!daftar.length) {
+      w.innerHTML = kosong(saringTunggakan.q ? 'Tidak ada tunggakan yang cocok dengan "' + e(saringTunggakan.q) + '".' : 'Tidak ada tunggakan. Semua KK lunas.', 'cek');
+      return;
+    }
+    w.innerHTML = '<div class="tabel-wadah"><table><thead><tr><th>Keluarga</th><th>Bulan tertunggak</th><th class="angka">Tagihan</th><th class="angka">Sudah dibayar</th><th class="angka">Sisa</th><th>Aksi</th></tr></thead><tbody>' +
+      daftar.map(function (x) {
+        var tertunggak = x.rows.filter(function (r) { return r.sisa > 0; });
+        var teksBulan = tertunggak.map(function (r) { return namaBulan(r.bulan, true) + (r.status === 'sebagian' ? ' sebagian' : ''); }).join(', ') + ' (' + tertunggak.length + ' bulan)';
+        return '<tr><td><b>' + e(x.k.kepala) + '</b><br><small style="color:var(--redup)">' + e(x.k.alamat) + '</small></td><td style="white-space:normal;min-width:140px">' + e(teksBulan) + '</td><td class="angka">' + rp(x.tagihan) + '</td><td class="angka">' + rp(x.terbayar) + '</td><td class="angka keluar"><b>' + rp(x.sisa) + '</b></td>' +
+          '<td><span class="baris-aksi">' + (x.k.wa ? '<a class="btn btn-wa btn-kecil" target="_blank" rel="noopener" href="' + linkPengingat(x.k) + '" aria-label="Kirim pengingat WA ke ' + e(x.k.kepala) + '">' + ik('wa') + 'Ingatkan WA</a>' : '<span style="color:var(--redup);font-size:13px">WA kosong</span>') + '<button type="button" class="btn btn-garis btn-kecil" data-bayar-dinamis="' + e(x.k.id) + '">Bayar dinamis</button></span></td></tr>';
+      }).join('') +
+      '</tbody><tfoot><tr><th colspan="4">Total tunggakan semua KK</th><th class="angka">' + rp(totalTunggakan()) + '</th><th></th></tr></tfoot></table></div>' +
+      '<p style="color:var(--redup);font-size:13px;margin-top:10px">Angka sisa sama dengan Rekap, detail KK, dan teks pengingat WA. File CSV yang diunduh adalah potret saat itu juga — unduh ulang untuk file terbaru.</p>';
+    stagger(w);
+  }
+  HAL.tunggakanPasca = function () {
+    gambarTunggakan();
+    $('#cariTunggakan').addEventListener('input', function () { saringTunggakan.q = this.value; gambarTunggakan(); });
+    $('#isiTunggakan').addEventListener('click', function (ev) {
+      var b = ev.target.closest('[data-bayar-dinamis]'); if (!b) return;
+      dinamisKK = b.dataset.bayarDinamis; dinamisPratinjau = null; iuranTab = 'dinamis';
+      pergi('#/panel/iuran/dinamis');
+    });
+  };
+
+  // --- Tarikan Lain (RT-6, T7.4; model T7.2, Q3: hanya RT)
+  var saringTarikan = { q: '' }, saringTarikanKK = { q: '' }, tarikanDetailId = '';
+  function cariTarikan(id) { return (D.tarikan || []).filter(function (t) { return t.id === id; })[0]; }
+  function pembayaranTarikan(tarikanId) {
+    return (D.pembayaran || []).filter(function (p) { return !p.batal && p.jenis === 'tarikan' && p.tarikanId === tarikanId; });
+  }
+  function totalTarikan(tarikanId) {
+    return pembayaranTarikan(tarikanId).reduce(function (s, p) { return s + (Number(p.jumlah) || 0); }, 0);
+  }
+  /* Status berteks + sisa Rp, token sama dengan iuran T7.3
+     (SISTEM-DESAIN-V7 4A): Lunas utama, Sebagian peringatan,
+     Belum bahaya, bebas netral. Warna hanya penguat. */
+  function lencanaTarikan(st) {
+    if (st.status === 'lunas') return '<span class="lencana">' + ik('cek') + 'Lunas</span>';
+    if (st.status === 'sebagian') return '<span class="lencana sebagian">Sebagian · sisa ' + rp(st.sisa) + '</span>';
+    if (st.status === 'bebas') return '<span class="lencana netral">Sudah bayar ' + rp(st.terbayar) + '</span>';
+    return st.target != null ? '<span class="lencana bahaya">Belum · ' + rp(st.sisa) + '</span>' : '<span class="lencana bahaya">Belum bayar</span>';
+  }
+  function lencanaStatusTarikan(t) {
+    return t.status === 'ditutup' ? '<span class="lencana netral">Ditutup</span>' : '<span class="lencana">Terbuka</span>';
+  }
+  HAL.tarikan = function (arg) {
+    tarikanDetailId = arg || '';
+    var t = tarikanDetailId ? cariTarikan(tarikanDetailId) : null;
+    if (tarikanDetailId && !t) tarikanDetailId = '';
+    if (t) {
+      return '<a class="btn btn-garis" href="#/panel/tarikan">' + ik('kiri') + 'Semua tarikan</a>' +
+        kepalaHal('Tarikan: ' + e(t.nama), namaRT() + ' · tarikan di luar iuran tetap', t.status !== 'ditutup' ? '<button type="button" class="btn btn-garis" data-tutup-tarikan="' + e(t.id) + '">Tutup tarikan</button>' : '') +
+        '<div class="alat"><div class="cari">' + ik('cari') + '<label class="sr" for="cariTarikanKK">Cari keluarga</label><input id="cariTarikanKK" type="search" placeholder="Cari nama kepala KK…" value="' + e(saringTarikanKK.q) + '"></div></div>' +
+        '<div id="isiTarikan"></div>';
+    }
+    return kepalaHal('Tarikan Lain', namaRT() + ' · tarikan di luar iuran tetap, contoh urunan kematian', '<button type="button" class="btn" data-tarikan-baru>' + ik('tambah') + 'Buat tarikan</button>') +
+      '<div class="alat"><div class="cari">' + ik('cari') + '<label class="sr" for="cariTarikan">Cari tarikan</label><input id="cariTarikan" type="search" placeholder="Cari nama tarikan…" value="' + e(saringTarikan.q) + '"></div></div>' +
+      '<div id="isiTarikan"></div>';
+  };
+  function gambarTarikan() {
+    var w = $('#isiTarikan'); if (!w) return;
+    if (tarikanDetailId) return gambarTarikanDetail(w);
+    var daftar = (D.tarikan || []).filter(function (t) { return cocokCari([t.nama], saringTarikan.q); })
+      .slice().sort(function (a, b) { return (a.status === b.status ? 0 : a.status === 'terbuka' ? -1 : 1) || String(b.tglMulai).localeCompare(String(a.tglMulai)); });
+    if (!daftar.length) {
+      w.innerHTML = kosong(saringTarikan.q ? 'Tidak ada tarikan yang cocok dengan "' + e(saringTarikan.q) + '".' : 'Belum ada tarikan. Klik "Buat tarikan" untuk mulai.', 'dompet');
+      return;
+    }
+    w.innerHTML = '<div class="kartu" style="padding:6px 18px"><ul class="daftar stagger">' + daftar.map(function (t) {
+      var target = t.targetPerKK != null ? 'Target ' + rp(t.targetPerKK) + ' per KK' : 'Bebas / sukarela';
+      return '<li><span class="avatar' + (t.status === 'ditutup' ? ' aksen' : '') + '">' + e(inisial(t.nama)) + '</span><div class="utama-baris"><b>' + e(t.nama) + '</b><small>' + target + ' · mulai ' + tglPanjang(t.tglMulai) + ' · terkumpul ' + rp(totalTarikan(t.id)) + (t.ket ? ' · ' + e(t.ket) : '') + '</small></div>' + lencanaStatusTarikan(t) +
+        '<a class="btn btn-garis btn-kecil" href="#/panel/tarikan/' + e(t.id) + '">Detail</a>' +
+        (t.status !== 'ditutup' ? '<button type="button" class="btn btn-garis btn-kecil" data-tutup-tarikan="' + e(t.id) + '">Tutup</button>' : '') + '</li>';
+    }).join('') + '</ul></div>' +
+      '<p style="color:var(--redup);font-size:13px;margin-top:10px">Tiap pembayaran tarikan masuk Kas ' + e(namaRT()) + ' berlabel nama tarikan. Tarikan yang ditutup tidak menerima pembayaran baru; riwayatnya tetap terbaca dan tidak dihapus.</p>';
+    stagger(w);
+  }
+  function gambarTarikanDetail(w) {
+    var t = cariTarikan(tarikanDetailId);
+    if (!t) { tarikanDetailId = ''; return gambarTarikan(); }
+    var ditutup = t.status === 'ditutup';
+    var bayar = pembayaranTarikan(t.id).slice().sort(function (a, b) { return String(b.tgl).localeCompare(String(a.tgl)) || String(b.id).localeCompare(String(a.id)); });
+    var kkUrut = saringDaftarIuran(D.kk, saringTarikanKK.q).slice().sort(function (a, b) { return a.alamat.localeCompare(b.alamat, 'id', { numeric: true }); });
+    var sudahN = D.kk.filter(function (k) { return statusTarikanKK(k, t).terbayar > 0; }).length;
+    var ringkas = '<div class="kartu" style="margin-bottom:16px"><div class="baris-aksi" style="margin-bottom:8px">' + lencanaStatusTarikan(t) +
+      '<span class="lencana netral">' + (t.targetPerKK != null ? 'Target ' + rp(t.targetPerKK) + ' per KK' : 'Bebas / sukarela') + '</span>' +
+      '<span class="lencana netral">Mulai ' + tglPanjang(t.tglMulai) + '</span></div>' +
+      '<p style="margin:0;color:var(--redup)">Terkumpul <b style="color:var(--teks)">' + rp(totalTarikan(t.id)) + '</b> · ' + sudahN + ' dari ' + D.kk.length + ' KK sudah bayar' + (t.ket ? ' · ' + e(t.ket) : '') + '</p>' +
+      (ditutup ? '<p class="pesan-tutup" role="status">Tarikan sudah ditutup — tidak menerima pembayaran baru. Riwayat di bawah tetap terbaca.</p>' : '') + '</div>';
+    var tabel = kkUrut.length ? '<div class="tabel-wadah"><table><thead><tr><th>Keluarga</th><th>Status tarikan</th><th class="angka">Sudah bayar</th><th class="angka">Sisa</th><th>Aksi</th></tr></thead><tbody>' +
+      kkUrut.map(function (k) {
+        var st = statusTarikanKK(k, t);
+        var sel = st.status === 'bebas' ? '' : ' class="sel-' + st.status + '"';
+        return '<tr><td><b>' + e(k.kepala) + '</b><br><small style="color:var(--redup)">' + e(k.alamat) + '</small></td><td' + sel + '>' + lencanaTarikan(st) + '</td><td class="angka">' + rp(st.terbayar) + '</td><td class="angka">' + (st.sisa != null ? rp(st.sisa) : '—') + '</td>' +
+          '<td>' + (ditutup ? '<span style="color:var(--redup);font-size:13px">Ditutup</span>' : '<button type="button" class="btn btn-garis btn-kecil" data-catat-tarikan="' + e(k.id) + '" aria-label="Catat bayar tarikan ' + e(t.nama) + ' untuk ' + e(k.kepala) + '">Catat bayar</button>') + '</td></tr>';
+      }).join('') +
+      '</tbody><tfoot><tr><th colspan="2">Terkumpul dari tarikan ini</th><th class="angka">' + rp(totalTarikan(t.id)) + '</th><th></th><th></th></tr></tfoot></table></div>'
+      : kosong(saringTarikanKK.q ? 'Tidak ada KK yang cocok dengan "' + e(saringTarikanKK.q) + '".' : 'Belum ada data KK.', 'warga');
+    var riwayat = '<h3 style="font-size:15px;margin:18px 0 8px">Riwayat pembayaran tarikan ini</h3>' + (bayar.length
+      ? '<ul class="riwayat-bayar">' + bayar.map(function (p) {
+        var k = cariKK(p.kkId);
+        return '<li><div class="baris-aksi" style="justify-content:space-between"><span><b>' + rp(p.jumlah) + '</b> · ' + e(k ? k.kepala : 'KK terhapus') + ' · ' + tglPanjang(p.tgl) + '</span><button type="button" class="btn btn-hapus btn-kecil" data-batal-tarikan="' + e(p.id) + '">Batalkan</button></div>' +
+          (p.ket ? '<small style="color:var(--redup)">' + e(p.ket) + '</small>' : '') + '</li>';
+      }).join('') + '</ul>'
+      : '<p style="color:var(--redup);font-size:14px;margin:0">Belum ada pembayaran tercatat untuk tarikan ini.</p>');
+    w.innerHTML = ringkas + tabel + riwayat;
+    stagger(w);
+  }
+  function formTarikan() {
+    modal('<form id="fTarikan" novalidate><div class="modal-kepala"><h2 id="modalJudul">Buat tarikan</h2><button type="button" class="ikon-btn" data-tutup aria-label="Tutup">' + ik('tutup') + '</button></div>' +
+      '<div class="form-grid">' +
+      bid('tNama', 'Nama tarikan', '<input id="tNama" name="nama" required value="" placeholder="mis. Urunan kematian">') +
+      bid('tTarget', 'Target per KK (Rp, boleh kosong)', '<input id="tTarget" name="targetPerKK" inputmode="numeric" value="" placeholder="20.000">', 'Kosongkan bila bebas / sukarela.') +
+      bid('tTgl', 'Tanggal mulai', '<input id="tTgl" name="tglMulai" type="date" required value="' + hariIni() + '">') + '</div>' +
+      bid('tKet', 'Keterangan (boleh kosong)', '<input id="tKet" name="ket" value="" placeholder="mis. Untuk keluarga almarhum Bpk. …">') +
+      '<p id="galatTarikan" role="alert" style="color:var(--bahaya);font-weight:600;margin:0"></p>' +
+      '<div class="modal-kaki"><button type="button" class="btn btn-garis" data-tutup>Batal</button><button class="btn" type="submit">' + ik('cek') + 'Buat tarikan</button></div></form>', function (m) {
+      var tgt = $('#tTarget', m);
+      tgt.addEventListener('input', function () { var v = this.value.replace(/\D/g, ''); this.value = v ? Number(v).toLocaleString('id-ID') : ''; });
+      $('#fTarikan', m).addEventListener('submit', function (ev) {
+        ev.preventDefault(); var f = ev.target;
+        var nama = f.nama.value.trim();
+        var targetIsi = f.targetPerKK.value.replace(/\D/g, '');
+        var galat = !nama ? 'Nama tarikan wajib diisi.' : targetIsi && Number(targetIsi) <= 0 ? 'Target per KK harus lebih dari 0 atau dikosongkan.' : !tglValidV7(f.tglMulai.value) ? 'Tanggal mulai tidak valid.' : '';
+        $('#galatTarikan', m).textContent = galat;
+        if (galat) return;
+        var hasil = buatTarikan(nama, targetIsi ? Number(targetIsi) : null, f.tglMulai.value, f.ket.value.trim());
+        if (!hasil.ok) { $('#galatTarikan', m).textContent = hasil.pesan || 'Gagal membuat tarikan.'; return; }
+        catatLog('tambah_tarikan', 'Buat tarikan ' + nama + (hasil.tarikan.targetPerKK != null ? ' target ' + rp(hasil.tarikan.targetPerKK) + '/KK' : ' bebas') + ' mulai ' + hasil.tarikan.tglMulai);
+        toast('Tarikan "' + nama + '" dibuat');
+        tutupModal(function () { pergi('#/panel/tarikan/' + hasil.tarikan.id); });
+      });
+    });
+  }
+  function formBayarTarikan(t, k) {
+    var st = statusTarikanKK(k, t);
+    var sisaTeks = st.target != null ? 'Sisa target: <b>' + rp(st.sisa) + '</b> dari ' + rp(st.target) + ' per KK.' : 'Tarikan bebas — tidak ada target per KK.';
+    var awal = st.sisa > 0 ? Number(st.sisa).toLocaleString('id-ID') : '';
+    modal('<form id="fBayarTarikan" novalidate><div class="modal-kepala"><h2 id="modalJudul">Catat bayar tarikan</h2><button type="button" class="ikon-btn" data-tutup aria-label="Tutup">' + ik('tutup') + '</button></div>' +
+      '<p style="margin:0 0 12px;color:var(--redup)">' + e(k.kepala) + ' · ' + e(k.alamat) + ' — tarikan <b style="color:var(--teks)">' + e(t.nama) + '</b>. Sudah bayar <b style="color:var(--teks)">' + rp(st.terbayar) + '</b>. ' + sisaTeks + '</p>' +
+      '<div class="form-grid">' +
+      bid('btJumlah', 'Jumlah diterima (Rp)', '<input id="btJumlah" name="jumlah" inputmode="numeric" required value="' + awal + '" placeholder="20.000">') +
+      bid('btTgl', 'Tanggal bayar', '<input id="btTgl" name="tgl" type="date" required max="' + hariIni() + '" value="' + hariIni() + '">', 'Boleh mundur (catat susulan), tidak boleh masa depan.') + '</div>' +
+      bid('btKet', 'Keterangan (boleh kosong)', '<input id="btKet" name="ket" value="" placeholder="mis. Tunai ke bendahara">') +
+      '<p id="galatBayarTarikan" role="alert" style="color:var(--bahaya);font-weight:600;margin:0"></p>' +
+      '<div class="modal-kaki"><button type="button" class="btn btn-garis" data-tutup>Batal</button><button class="btn" type="submit">' + ik('cek') + 'Simpan pembayaran</button></div></form>', function (m) {
+      var jml = $('#btJumlah', m);
+      jml.addEventListener('input', function () { var v = this.value.replace(/\D/g, ''); this.value = v ? Number(v).toLocaleString('id-ID') : ''; });
+      $('#fBayarTarikan', m).addEventListener('submit', function (ev) {
+        ev.preventDefault(); var f = ev.target;
+        var n = Number(f.jumlah.value.replace(/\D/g, ''));
+        var galat = !n ? 'Jumlah harus lebih dari 0.' : !tglValidV7(f.tgl.value) ? 'Tanggal bayar tidak valid.' : f.tgl.value > hariIni() ? 'Tanggal bayar tidak boleh di masa depan.' : '';
+        $('#galatBayarTarikan', m).textContent = galat;
+        if (galat) return;
+        var hasil = buatPembayaranTarikan(k.id, t.id, n, f.tgl.value, f.ket.value.trim());
+        if (!hasil.ok) { $('#galatBayarTarikan', m).textContent = hasil.pesan || 'Gagal menyimpan pembayaran.'; return; }
+        var sesudah = statusTarikanKK(k, t);
+        catatLog('bayar_tarikan', 'Bayar tarikan ' + t.nama + ' ' + rp(n) + ' ' + f.tgl.value + ' — ' + k.kepala + (sesudah.sisa != null ? ' (sisa ' + rp(sesudah.sisa) + ')' : ' (terkumpul ' + rp(sesudah.terbayar) + ')'));
+        tutupModal(); gambarTarikan();
+        toast('Pembayaran ' + k.kepala + ' ' + rp(n) + ' tersimpan');
+      });
+    });
+  }
+  function mintaTutupTarikan(id) {
+    var t = cariTarikan(id); if (!t) return;
+    konfirmasi('Tutup tarikan "' + t.nama + '"?', 'Tarikan tidak menerima pembayaran baru. Riwayat pembayaran tetap terbaca dan tidak dihapus.', 'Tutup tarikan', function () {
+      var hasil = tutupTarikan(t.id);
+      if (!hasil.ok) { toast(hasil.pesan || 'Gagal menutup tarikan', 'bahaya'); return; }
+      catatLog('tutup_tarikan', 'Tutup tarikan ' + t.nama + ' (terkumpul ' + rp(totalTarikan(t.id)) + ')');
+      gambarTarikan();
+      toast('Tarikan "' + t.nama + '" ditutup');
+    });
+  }
+  HAL.tarikanPasca = function (arg) {
+    tarikanDetailId = arg || '';
+    gambarTarikan();
+    var cari = $('#cariTarikan'); if (cari) cari.addEventListener('input', function () { saringTarikan.q = this.value; gambarTarikan(); });
+    var cariKKEl = $('#cariTarikanKK'); if (cariKKEl) cariKKEl.addEventListener('input', function () { saringTarikanKK.q = this.value; gambarTarikan(); });
+    var baru = $('[data-tarikan-baru]'); if (baru) baru.addEventListener('click', function () { formTarikan(); });
+    var tutupKepala = $('.kepala-hal [data-tutup-tarikan]');
+    if (tutupKepala) tutupKepala.addEventListener('click', function () { mintaTutupTarikan(tutupKepala.dataset.tutupTarikan); });
+    $('#isiTarikan').addEventListener('click', function (ev) {
+      var tp = ev.target.closest('[data-tutup-tarikan]');
+      if (tp) { mintaTutupTarikan(tp.dataset.tutupTarikan); return; }
+      var cb = ev.target.closest('[data-catat-tarikan]');
+      if (cb) {
+        var tC = cariTarikan(tarikanDetailId), kC = cariKK(cb.dataset.catatTarikan);
+        if (tC && kC) formBayarTarikan(tC, kC);
+        return;
+      }
+      var bb = ev.target.closest('[data-batal-tarikan]');
+      if (bb) {
+        var p = (D.pembayaran || []).filter(function (x) { return x.id === bb.dataset.batalTarikan; })[0]; if (!p) return;
+        var tB = cariTarikan(p.tarikanId), kB = cariKK(p.kkId);
+        konfirmasi('Batalkan pembayaran tarikan ' + (kB ? kB.kepala : '') + '?', 'Pembayaran ' + rp(p.jumlah) + ' tanggal ' + tglPanjang(p.tgl) + ' untuk tarikan ' + (tB ? tB.nama : '') + ' dibatalkan. Baris kas terkait ikut batal dan status tarikan kembali seperti sebelum pembayaran ini.', 'Batalkan pembayaran', function () {
+          var hasil = batalPembayaran(p.id);
+          if (!hasil.ok) { toast(hasil.pesan || 'Gagal membatalkan pembayaran', 'bahaya'); return; }
+          catatLog('batal_bayar_tarikan', 'Batal bayar tarikan ' + (tB ? tB.nama : '') + ' ' + rp(p.jumlah) + ' ' + p.tgl + ' — ' + (kB ? kB.kepala : ''));
+          gambarTarikan();
+          toast('Pembayaran tarikan dibatalkan');
+        });
+      }
+    });
+  };
+
   // --- Kas
   var kasSaring = 'semua', saringKas = { q: '' };
-  HAL.kas = function () {
-    var b = bulanKey(), km = kasBulan(b);
-    return kepalaHal('Kas RT', 'Saldo per hari ini', '<button class="btn btn-garis" data-csv="kas">' + ik('unduh') + 'CSV</button><button class="btn" data-kas-baru>' + ik('tambah') + 'Catat transaksi</button>') +
-      '<div class="grid grid-4 stagger" style="margin-bottom:16px"><div class="kartu stat"><div class="label"><i>' + ik('dompet') + '</i>Saldo</div><div class="nilai" data-rp data-hitung="' + saldo() + '">0</div></div>' +
+  /* T7.5 (RT-7/RT-8): buku RT saja. Baris otomatis = terhubung ke
+     pembayaran (pembayaranId / ref iuran: / ref pembayaran:); baris
+     itu ditandai sumbernya dan tidak diedit/dihapus di Kas — koreksi
+     lewat pembayaran asalnya (PRD 9C). Kategori tambahan (Q7)
+     tersimpan per buku di D.kategoriTambahan sebagai
+     {nama, jenis, wilayah}; entri string lama dibaca sebagai nama. */
+  function kasOtomatis(x) { return !!(x.pembayaranId || /^iuran:/.test(x.ref || '') || /^pembayaran:/.test(x.ref || '')); }
+  function sumberKas(x) {
+    if (x.kategori === 'Saldo awal') return 'Saldo awal';
+    var p = x.pembayaranId ? (D.pembayaran || []).filter(function (y) { return y.id === x.pembayaranId; })[0] : null;
+    if (p) return p.jenis === 'tarikan' ? 'Tarikan' : 'Iuran';
+    if (/^iuran:/.test(x.ref || '')) return 'Iuran';
+    if (kasOtomatis(x) && x.kategori === 'Iuran') return 'Iuran';
+    return 'Kas manual';
+  }
+  /* T7.6: kategori tambahan per buku (Q7) — entri string lama dibaca
+     sebagai buku RT. Buku RW memakai daftar dasar yang sama tanpa
+     'Iuran' (RW tidak punya iuran; PRD 6C RW-2). */
+  function kategoriTambahanBuku(jenis, wilayah) {
+    return (D.kategoriTambahan || []).map(function (k) { return typeof k === 'string' ? { nama: k, jenis: null, wilayah: 'rt' } : k; })
+      .filter(function (k) { return k && k.nama && (!k.wilayah || k.wilayah === wilayah) && (!k.jenis || k.jenis === jenis); })
+      .map(function (k) { return k.nama; });
+  }
+  function kategoriKas(jenis, wilayah) {
+    var daftar = KATEGORI[jenis].slice();
+    if (wilayah === 'rw') daftar = daftar.filter(function (n) { return n !== 'Iuran'; });
+    kategoriTambahanBuku(jenis, wilayah).forEach(function (n) { if (daftar.indexOf(n) < 0) daftar.push(n); });
+    return daftar;
+  }
+  function tambahKategori(nama, jenis, wilayah) {
+    var nm = String(nama || '').trim(); if (!nm) return '';
+    var ada = kategoriKas(jenis, wilayah).some(function (n) { return n.toLowerCase() === nm.toLowerCase(); });
+    if (!ada) { D.kategoriTambahan = D.kategoriTambahan || []; D.kategoriTambahan.push({ nama: nm, jenis: jenis, wilayah: wilayah }); }
+    return nm;
+  }
+  function kategoriTambahanRT(jenis) { return kategoriTambahanBuku(jenis, 'rt'); }
+  function kategoriKasRT(jenis) { return kategoriKas(jenis, 'rt'); }
+  function tambahKategoriRT(nama, jenis) { return tambahKategori(nama, jenis, 'rt'); }
+  function barisSaldoAwal(wilayah) { return bukuKas(wilayah).filter(function (x) { return x.kategori === 'Saldo awal'; })[0] || null; }
+  function barisSaldoAwalRT() { return barisSaldoAwal('rt'); }
+  /* Urutan buku untuk laporan: tanggal naik, lalu urutan catat
+     (posisi di D.kas) untuk tanggal yang sama (PRD 8A). */
+  function urutBuku(wilayah) {
+    return (D.kas || []).map(function (x, i) { return { x: x, i: i }; })
+      .filter(function (r) { return (r.x.wilayah || 'rt') === wilayah; })
+      .sort(function (a, b) { return String(a.x.tgl).localeCompare(String(b.x.tgl)) || a.i - b.i; })
+      .map(function (r) { return r.x; });
+  }
+  function urutBukuRT() { return urutBuku('rt'); }
+  /* Satu hitungan bersama layar + CSV Laporan Kas Utama (RT dan RW):
+     saldo berjalan selalu dari awal buku; ringkasan periode = saldo
+     sebelum periode (+ saldo awal di dalam periode) + masuk/keluar
+     periode. Baris Saldo awal bukan pemasukan periode (17B poin 7). */
+  function hitungLaporan(wilayah, dari, sampai) {
+    var saldoJalan = 0, saldoSebelum = 0, saldoAwalPeriode = 0, masukPeriode = 0, keluarPeriode = 0, baris = [];
+    urutBuku(wilayah).forEach(function (x) {
+      var jml = Number(x.jumlah) || 0, tanda = x.jenis === 'masuk' ? 1 : -1;
+      saldoJalan += tanda * jml;
+      var diPeriode = (!dari || x.tgl >= dari) && (!sampai || x.tgl <= sampai);
+      if (!diPeriode) { if (!dari || x.tgl < dari) saldoSebelum += tanda * jml; return; }
+      if (x.kategori === 'Saldo awal') saldoAwalPeriode += tanda * jml;
+      else if (x.jenis === 'masuk') masukPeriode += jml; else keluarPeriode += jml;
+      baris.push({ x: x, saldo: saldoJalan });
+    });
+    saldoAwalPeriode += saldoSebelum;
+    return { baris: baris, saldoAwalPeriode: saldoAwalPeriode, masukPeriode: masukPeriode, keluarPeriode: keluarPeriode, saldoAkhir: saldoAwalPeriode + masukPeriode - keluarPeriode };
+  }
+  function hitungLaporanRT(dari, sampai) { return hitungLaporan('rt', dari, sampai); }
+  /* T7.6 (RW-2): satu layar Kas bersama untuk buku RT dan buku RW —
+     pola, hitungan, dan form sama; yang beda hanya buku, judul
+     wilayah, dan teks pengantar. Buku RW tidak punya baris otomatis
+     iuran dan tidak ada fitur setoran RT ke RW khusus (Q1). */
+  function halKas(buku) {
+    var b = bulanKey(), km = kasBulan(b, buku), rw = buku === 'rw';
+    return kepalaHal(rw ? 'Kas RW' : 'Kas RT', labelBuku(buku) + ' · Saldo per hari ini', '<a class="btn btn-garis" href="#/panel/' + (rw ? 'laporan-rw' : 'laporan') + '">' + ik('kas') + 'Laporan Kas Utama</a><button class="btn btn-garis" data-csv="' + (rw ? 'kas-rw' : 'kas') + '">' + ik('unduh') + 'CSV</button><button class="btn" data-kas-baru>' + ik('tambah') + 'Catat transaksi</button>') +
+      (rw
+        ? '<p style="color:var(--redup);margin:0 0 14px">Hanya transaksi kas ' + e(namaRW()) + ' sendiri, diisi manual oleh bendahara RW. Tidak ada baris otomatis dari iuran, dan RW tidak melihat kas RT mana pun. Bila ada pembayaran RT ke RW, bendahara RW mencatatnya sebagai kas masuk biasa di sini.</p>'
+        : '<p style="color:var(--redup);margin:0 0 14px">Semua transaksi kas ' + e(namaRT()) + '. Baris dari iuran dan tarikan terisi otomatis dan ditandai sumbernya; baris manual diisi bendahara. Baris otomatis tidak diubah di layar ini — koreksi lewat pembayaran asalnya.</p>') +
+      '<div class="grid grid-4 stagger" style="margin-bottom:16px"><div class="kartu stat"><div class="label"><i>' + ik('dompet') + '</i>Saldo</div><div class="nilai" data-rp data-hitung="' + saldoBuku(buku) + '">0</div></div>' +
       '<div class="kartu stat"><div class="label"><i>' + ik('unduh') + '</i>Masuk ' + BULAN[new Date().getMonth()] + '</div><div class="nilai masuk" data-rp data-hitung="' + km.masuk + '">0</div></div>' +
       '<div class="kartu stat"><div class="label"><i class="aksen">' + ik('unggah') + '</i>Keluar ' + BULAN[new Date().getMonth()] + '</div><div class="nilai keluar" data-rp data-hitung="' + km.keluar + '">0</div></div></div>' +
-      '<section class="kartu" style="margin-bottom:16px"><h2>Arus kas 6 bulan</h2>' + grafikKas(6) + '</section>' +
+      '<section class="kartu" style="margin-bottom:16px"><h2>Arus kas 6 bulan</h2>' + grafikKas(6, buku) + '</section>' +
       '<div class="alat"><div class="cari">' + ik('cari') + '<label class="sr" for="cariKas">Cari kas</label><input id="cariKas" type="search" placeholder="Cari keterangan transaksi…" value="' + e(saringKas.q) + '"></div>' +
       '<div class="chip-grup" role="group" aria-label="Saring jenis">' + [['semua', 'Semua'], ['masuk', 'Pemasukan'], ['keluar', 'Pengeluaran']].map(function (s) { return '<button class="chip" data-kas-saring="' + s[0] + '" aria-pressed="' + (kasSaring === s[0]) + '">' + s[1] + '</button>'; }).join('') + '</div></div><div id="daftarKas"></div>';
-  };
-  function gambarKas() {
-    var d = saringDaftarKas(D.kas.filter(function (x) { return kasSaring === 'semua' || x.jenis === kasSaring; }), saringKas.q).sort(function (a, b) { return b.tgl.localeCompare(a.tgl); }).slice(0, 80);
-    $('#daftarKas').innerHTML = d.length ? '<div class="tabel-wadah"><table><thead><tr><th>Tanggal</th><th>Keterangan</th><th>Kategori</th><th class="angka">Jumlah</th><th><span class="sr">Aksi</span></th></tr></thead><tbody>' + d.map(function (x) {
-      return '<tr><td>' + tglPanjang(x.tgl) + '</td><td style="white-space:normal;min-width:180px">' + e(x.ket) + '</td><td><span class="lencana ' + (x.jenis === 'masuk' ? '' : 'aksen') + '">' + e(x.kategori) + '</span></td><td class="angka ' + x.jenis + '"><b>' + (x.jenis === 'masuk' ? '+' : '−') + rp(x.jumlah) + '</b></td><td>' + (x.ref ? '<small style="color:var(--redup)">otomatis</small>' : '<button class="btn btn-garis btn-kecil btn-ikon" data-ubah-kas="' + x.id + '" aria-label="Ubah transaksi ' + e(x.ket) + '">' + ik('sunting') + '</button>') + '</td></tr>';
-    }).join('') + '</tbody></table></div>' + (D.kas.length > 80 ? '<p style="color:var(--redup);font-size:13px">Menampilkan 80 transaksi terbaru. Ekspor CSV untuk melihat semua.</p>' : '') : kosong(saringKas.q ? 'Tidak ada transaksi yang cocok dengan "' + e(saringKas.q) + '".' : 'Belum ada transaksi.', 'kas');
   }
-  HAL.kasPasca = function (arg) {
-    gambarKas();
-    $('#cariKas').addEventListener('input', function () { saringKas.q = this.value; gambarKas(); });
-    $$('[data-kas-saring]').forEach(function (b) { b.addEventListener('click', function () { kasSaring = b.dataset.kasSaring; $$('[data-kas-saring]').forEach(function (x) { x.setAttribute('aria-pressed', x === b); }); gambarKas(); }); });
-    $('[data-kas-baru]').addEventListener('click', function () { formKas(); });
+  HAL.kas = function () { return halKas('rt'); };
+  HAL['kas-rw'] = function () { return halKas('rw'); };
+  function gambarKas(buku) {
+    buku = buku || 'rt';
+    var bukuBaris = bukuKas(buku);
+    var d = saringDaftarKas(bukuBaris.filter(function (x) { return kasSaring === 'semua' || x.jenis === kasSaring; }), saringKas.q)
+      .map(function (x) { return { x: x, i: (D.kas || []).indexOf(x) }; })
+      .sort(function (a, b) { return String(b.x.tgl).localeCompare(String(a.x.tgl)) || b.i - a.i; })
+      .slice(0, 80).map(function (r) { return r.x; });
+    $('#daftarKas').innerHTML = d.length ? '<div class="tabel-wadah"><table><thead><tr><th>Tanggal</th><th>Keterangan</th><th>Kategori / sumber</th><th class="angka">Jumlah</th><th><span class="sr">Aksi</span></th></tr></thead><tbody>' + d.map(function (x) {
+      var otomatis = kasOtomatis(x), sumber = sumberKas(x);
+      var labelKat = e(x.kategori) + (otomatis ? ' (otomatis)' : sumber === 'Saldo awal' ? '' : ' (manual)');
+      return '<tr><td>' + tglPanjang(x.tgl) + '</td><td style="white-space:normal;min-width:180px">' + e(x.ket) + '</td><td><span class="lencana ' + (x.jenis === 'masuk' ? '' : 'aksen') + '">' + labelKat + '</span>' + (otomatis ? '<br><small style="color:var(--redup)">Koreksi lewat pembayaran asal (' + e(sumber) + ')</small>' : '') + '</td><td class="angka ' + x.jenis + '"><b>' + (x.jenis === 'masuk' ? '+' : '−') + rp(x.jumlah) + '</b></td><td>' + (otomatis ? '<small style="color:var(--redup)">otomatis</small>' : '<button class="btn btn-garis btn-kecil btn-ikon" data-ubah-kas="' + x.id + '" aria-label="Ubah transaksi ' + e(x.ket) + '">' + ik('sunting') + '</button>') + '</td></tr>';
+    }).join('') + '</tbody></table></div>' + (bukuBaris.length > 80 ? '<p style="color:var(--redup);font-size:13px">Menampilkan 80 transaksi terbaru. Ekspor CSV untuk melihat semua.</p>' : '') : kosong(saringKas.q ? 'Tidak ada transaksi yang cocok dengan "' + e(saringKas.q) + '".' : 'Belum ada transaksi.', 'kas');
+  }
+  function pascaKas(buku, arg) {
+    gambarKas(buku);
+    $('#cariKas').addEventListener('input', function () { saringKas.q = this.value; gambarKas(buku); });
+    $$('[data-kas-saring]').forEach(function (b) { b.addEventListener('click', function () { kasSaring = b.dataset.kasSaring; $$('[data-kas-saring]').forEach(function (x) { x.setAttribute('aria-pressed', x === b); }); gambarKas(buku); }); });
+    $('[data-kas-baru]').addEventListener('click', function () { formKas(null, buku); });
     $('#daftarKas').addEventListener('click', function (ev) { var b = ev.target.closest('[data-ubah-kas]'); if (b) formKas(D.kas.filter(function (x) { return x.id === b.dataset.ubahKas; })[0]); });
-    if (arg === 'baru') { history.replaceState(null, '', '#/panel/kas'); formKas(); }
-  };
+    if (arg === 'baru') { history.replaceState(null, '', '#/panel/' + (buku === 'rw' ? 'kas-rw' : 'kas')); formKas(null, buku); }
+  }
+  HAL.kasPasca = function (arg) { pascaKas('rt', arg); };
+  HAL['kas-rwPasca'] = function (arg) { pascaKas('rw', arg); };
   var KATEGORI = { masuk: ['Iuran', 'Donasi', 'Sewa fasilitas', 'Saldo awal', 'Lainnya'], keluar: ['Kebersihan', 'Keamanan', 'Listrik', 'Perbaikan', 'Sosial', 'Kegiatan', 'Administrasi', 'Lainnya'] };
-  function formKas(x) {
+  function formKas(x, buku) {
+    /* Baris otomatis tidak pernah dibuka di form ini: koreksinya lewat
+       pembayaran asal supaya tidak hitung ganda (PRD 9C). */
+    if (x && kasOtomatis(x)) { toast('Baris otomatis tidak diubah di Kas. Koreksi lewat pembayaran asalnya.', 'bahaya'); return; }
+    /* T7.6: buku tujuan baris baru dari layar pemanggil; baris yang
+       diubah mengikuti buku barisnya sendiri. */
+    buku = buku || (x && x.wilayah) || 'rt';
     var baru = !x; x = x || { jenis: 'keluar', tgl: hariIni(), kategori: 'Kebersihan' };
     modal('<form id="fKas"><div class="modal-kepala"><h2 id="modalJudul">' + (baru ? 'Catat transaksi' : 'Ubah transaksi') + '</h2><button type="button" class="ikon-btn" data-tutup aria-label="Tutup">' + ik('tutup') + '</button></div>' +
       '<div class="chip-grup" role="radiogroup" aria-label="Jenis transaksi" style="margin-bottom:14px">' + ['masuk', 'keluar'].map(function (j) { return '<button type="button" class="chip" data-jenis="' + j + '" role="radio" aria-checked="' + (x.jenis === j) + '" aria-pressed="' + (x.jenis === j) + '">' + (j === 'masuk' ? 'Pemasukan' : 'Pengeluaran') + '</button>'; }).join('') + '</div>' +
       '<div class="form-grid">' + bid('kJml', 'Jumlah (Rp)', '<input id="kJml" name="jumlah" inputmode="numeric" required value="' + (x.jumlah ? Number(x.jumlah).toLocaleString('id-ID') : '') + '" placeholder="50.000">') +
       bid('kTgl', 'Tanggal', '<input id="kTgl" name="tgl" type="date" required value="' + e(x.tgl) + '">') +
       bid('kKat', 'Kategori', '<select id="kKat" name="kategori"></select>') + '</div>' +
-      bid('kKet', 'Keterangan', '<input id="kKet" name="ket" required value="' + e(x.ket) + '" placeholder="mis. Honor petugas sampah">') +
+      '<div id="kKatBaruWadah" hidden>' + bid('kKatBaru', 'Nama kategori baru', '<input id="kKatBaru" name="kategoriBaru" maxlength="40" placeholder="mis. Konsumsi rapat">', 'Kategori baru tersimpan untuk kas ' + e(labelBuku(buku)) + ' dan tampil di pilihan berikutnya.') + '</div>' +
+      bid('kKet', 'Keterangan (wajib diisi)', '<input id="kKet" name="ket" required value="' + e(x.ket) + '" placeholder="mis. Perbaikan jalan rusak di gang contoh (insidentil)">') +
       '<p id="galatKas" role="alert" style="color:var(--bahaya);font-weight:600;margin:0"></p>' +
       '<div class="modal-kaki">' + (baru ? '' : '<button type="button" class="btn btn-hapus kiri" data-hapus>Hapus</button>') + '<button type="button" class="btn btn-garis" data-tutup>Batal</button><button class="btn" type="submit">' + ik('cek') + 'Simpan</button></div></form>', function (m) {
-      var jenis = x.jenis, sel = $('#kKat', m);
-      function isiKat() { sel.innerHTML = opsi(KATEGORI[jenis], x.kategori); }
+      var jenis = x.jenis, sel = $('#kKat', m), wadahBaru = $('#kKatBaruWadah', m);
+      function isiKat() {
+        var daftar = kategoriKas(jenis, buku);
+        if (x.kategori && daftar.indexOf(x.kategori) < 0) daftar.push(x.kategori);
+        sel.innerHTML = opsi(daftar, x.kategori) + '<option value="__baru__">+ Tambah kategori sendiri</option>';
+        wadahBaru.hidden = sel.value !== '__baru__';
+      }
       isiKat();
+      sel.addEventListener('change', function () { wadahBaru.hidden = sel.value !== '__baru__'; if (!wadahBaru.hidden) $('#kKatBaru', m).focus(); });
       $$('[data-jenis]', m).forEach(function (b) { b.addEventListener('click', function () { jenis = b.dataset.jenis; $$('[data-jenis]', m).forEach(function (y) { y.setAttribute('aria-checked', y === b); y.setAttribute('aria-pressed', y === b); }); isiKat(); }); });
       var jml = $('#kJml', m);
       jml.addEventListener('input', function () { var v = this.value.replace(/\D/g, ''); this.value = v ? Number(v).toLocaleString('id-ID') : ''; });
-      if (!baru) $('[data-hapus]', m).addEventListener('click', function () { catatLog('hapus_kas', (x.jenis === 'masuk' ? 'Pemasukan ' : 'Pengeluaran ') + rp(x.jumlah) + ' — ' + x.ket); D.kas = D.kas.filter(function (y) { return y !== x; }); simpan(); tutupModal(); render(); toast('Transaksi dihapus'); });
+      if (!baru) $('[data-hapus]', m).addEventListener('click', function () {
+        konfirmasi('Hapus transaksi ini?', (x.jenis === 'masuk' ? 'Pemasukan ' : 'Pengeluaran ') + rp(x.jumlah) + ' tanggal ' + tglPanjang(x.tgl) + ' — ' + x.ket + ' akan dihapus dari kas ' + labelBuku(buku) + '. Saldo dan laporan ikut berubah.', 'Hapus', function () {
+          catatLog('hapus_kas', (x.jenis === 'masuk' ? 'Pemasukan ' : 'Pengeluaran ') + rp(x.jumlah) + ' — ' + x.ket);
+          D.kas = D.kas.filter(function (y) { return y !== x; }); simpan(); render(); toast('Transaksi dihapus');
+        });
+      });
       $('#fKas', m).addEventListener('submit', function (ev) {
-        ev.preventDefault(); var f = ev.target, n = Number(f.jumlah.value.replace(/\D/g, ''));
-        if (!n) { $('#galatKas', m).textContent = 'Jumlah harus lebih dari 0.'; jml.focus(); return; }
-        if (!f.ket.value.trim()) { $('#galatKas', m).textContent = 'Keterangan wajib diisi.'; f.ket.focus(); return; }
-        var data = { jenis: jenis, jumlah: n, tgl: f.tgl.value || hariIni(), kategori: f.kategori.value, ket: f.ket.value.trim() };
-        if (baru) { data.id = idBaru('ks'); D.kas.push(data); } else Object.assign(x, data);
+        ev.preventDefault(); var f = ev.target, n = Math.floor(Number(f.jumlah.value.replace(/\D/g, '')) || 0), galat = $('#galatKas', m);
+        if (!n || n <= 0) { galat.textContent = 'Jumlah harus lebih dari 0.'; jml.focus(); return; }
+        var tgl = f.tgl.value || hariIni();
+        if (!tglValidV7(tgl)) { galat.textContent = 'Tanggal tidak valid.'; f.tgl.focus(); return; }
+        if (tgl > hariIni()) { galat.textContent = 'Tanggal tidak boleh di masa depan.'; f.tgl.focus(); return; }
+        if (!f.ket.value.trim()) { galat.textContent = 'Keterangan wajib diisi.'; f.ket.focus(); return; }
+        var kategori = f.kategori.value;
+        if (kategori === '__baru__') {
+          kategori = String(f.kategoriBaru.value || '').trim();
+          if (!kategori) { galat.textContent = 'Nama kategori baru wajib diisi.'; f.kategoriBaru.focus(); return; }
+        }
+        /* Q12: cicilan iuran tidak boleh dicatat sebagai kas manual
+           kategori Iuran tanpa pembayaran (anti hitung ganda). */
+        var cekKat = validasiKasManual(kategori);
+        if (!cekKat.ok) { galat.textContent = cekKat.pesan; f.kategori.focus(); return; }
+        if (kategori === 'Saldo awal') {
+          var saLain = barisSaldoAwal(buku);
+          if (saLain && saLain !== x) { galat.textContent = 'Saldo awal sudah ada. Koreksi lewat Pengaturan keuangan supaya tidak dobel.'; f.kategori.focus(); return; }
+        }
+        if (f.kategori.value === '__baru__') kategori = tambahKategori(kategori, jenis, buku);
+        var data = { jenis: jenis, jumlah: n, tgl: tgl, kategori: kategori, ket: f.ket.value.trim() };
+        if (baru) { data.id = idBaru('ks'); data.wilayah = buku; data.wilayahId = wilayahSesiAman(); D.kas.push(data); } else Object.assign(x, data);
         catatLog(baru ? 'tambah_kas' : 'ubah_kas', (jenis === 'masuk' ? 'Pemasukan ' : 'Pengeluaran ') + rp(n) + ' — ' + data.ket);
         simpan(); tutupModal(); render(); toast((jenis === 'masuk' ? 'Pemasukan ' : 'Pengeluaran ') + rp(n) + ' dicatat');
       });
     });
   }
+
+  // --- Laporan Kas Utama RT (T7.5, RT-8)
+  var laporanPeriode = { mode: 'semua', bulan: bulanKey(), tahun: String(new Date().getFullYear()) };
+  function batasPeriodeLaporan() {
+    if (laporanPeriode.mode === 'bulan' && bulanValidV7(laporanPeriode.bulan)) {
+      var akhir = new Date(+laporanPeriode.bulan.slice(0, 4), +laporanPeriode.bulan.slice(5), 0);
+      return { dari: laporanPeriode.bulan + '-01', sampai: laporanPeriode.bulan + '-' + String(akhir.getDate()).padStart(2, '0') };
+    }
+    if (laporanPeriode.mode === 'tahun' && /^\d{4}$/.test(laporanPeriode.tahun)) return { dari: laporanPeriode.tahun + '-01-01', sampai: laporanPeriode.tahun + '-12-31' };
+    return { dari: '', sampai: '' };
+  }
+  /* T7.6 (RW-3): satu layar Laporan Kas Utama bersama untuk buku RT
+     dan buku RW (hitungLaporan yang sama); laporan RW terpisah total
+     dari laporan RT — baris buku lain tidak pernah ikut terhitung. */
+  function halLaporan(buku) {
+    var rw = buku === 'rw';
+    return kepalaHal(rw ? 'Laporan Kas Utama RW' : 'Laporan Kas Utama RT', labelBuku(buku) + ' · satu buku uang ' + (rw ? 'RW' : 'RT') + ', urut tanggal dengan saldo berjalan', '<button class="btn btn-garis" id="btnLaporanCetak">' + ik('cetak') + 'Cetak</button><button class="btn" id="btnLaporanCsv">' + ik('unduh') + 'Unduh CSV</button>') +
+      (rw
+        ? '<p style="color:var(--redup);margin:0 0 14px">Semua transaksi uang ' + e(namaRW()) + ': kas manual masuk/keluar dan saldo awal RW. Terpisah total dari laporan RT — transaksi RT tidak tampil di sini. Saldo berjalan selalu dihitung dari awal buku, termasuk saat periode disaring.</p>'
+        : '<p style="color:var(--redup);margin:0 0 14px">Semua transaksi uang ' + e(namaRT()) + ': iuran, tarikan, kas manual, dan saldo awal. Saldo berjalan selalu dihitung dari awal buku, termasuk saat periode disaring.</p>') +
+      '<div class="alat"><div class="bidang" style="min-width:170px"><label for="periodeMode">Periode</label><select id="periodeMode"><option value="semua"' + (laporanPeriode.mode === 'semua' ? ' selected' : '') + '>Semua</option><option value="bulan"' + (laporanPeriode.mode === 'bulan' ? ' selected' : '') + '>Bulan</option><option value="tahun"' + (laporanPeriode.mode === 'tahun' ? ' selected' : '') + '>Tahun</option></select></div>' +
+      '<div class="bidang" id="periodeBulanWadah" style="min-width:170px"' + (laporanPeriode.mode === 'bulan' ? '' : ' hidden') + '><label for="periodeBulan">Bulan</label><input id="periodeBulan" type="month" value="' + e(laporanPeriode.bulan) + '"></div>' +
+      '<div class="bidang" id="periodeTahunWadah" style="min-width:130px"' + (laporanPeriode.mode === 'tahun' ? '' : ' hidden') + '><label for="periodeTahun">Tahun</label><input id="periodeTahun" type="number" min="2000" max="2100" value="' + e(laporanPeriode.tahun) + '"></div></div>' +
+      '<div class="grid grid-4 stagger" style="margin-bottom:16px">' +
+      '<div class="kartu stat"><div class="label"><i>' + ik('dompet') + '</i>Saldo awal periode</div><div class="nilai" id="lapSaldoAwal">—</div></div>' +
+      '<div class="kartu stat"><div class="label"><i>' + ik('unduh') + '</i>Total masuk periode</div><div class="nilai masuk" id="lapMasuk">—</div></div>' +
+      '<div class="kartu stat"><div class="label"><i class="aksen">' + ik('unggah') + '</i>Total keluar periode</div><div class="nilai keluar" id="lapKeluar">—</div></div>' +
+      '<div class="kartu stat"><div class="label"><i>' + ik('kas') + '</i>Saldo akhir</div><div class="nilai" id="lapSaldoAkhir">—</div></div></div>' +
+      '<div id="isiLaporan"></div>' +
+      '<p style="color:var(--redup);font-size:13px;margin-top:12px">File unduhan adalah potret saat diunduh. Transaksi sesudah unduh tidak masuk file lama; unduh ulang untuk file terbaru.</p>';
+  }
+  HAL.laporan = function () { return halLaporan('rt'); };
+  HAL['laporan-rw'] = function () { return halLaporan('rw'); };
+  function gambarLaporan(buku) {
+    buku = buku || 'rt';
+    var batas = batasPeriodeLaporan(), h = hitungLaporan(buku, batas.dari, batas.sampai);
+    $('#lapSaldoAwal').textContent = rp(h.saldoAwalPeriode);
+    $('#lapMasuk').textContent = rp(h.masukPeriode);
+    $('#lapKeluar').textContent = rp(h.keluarPeriode);
+    $('#lapSaldoAkhir').textContent = rp(h.saldoAkhir);
+    $('#isiLaporan').innerHTML = h.baris.length ? '<div class="tabel-wadah" tabindex="0" aria-label="Laporan kas utama ' + e(labelBuku(buku)) + ', dapat digeser ke samping"><table><thead><tr><th>Tanggal</th><th>Keterangan</th><th>Kategori</th><th class="angka">Masuk</th><th class="angka">Keluar</th><th class="angka">Saldo</th></tr></thead><tbody>' + h.baris.map(function (r) {
+      var x = r.x, sa = x.kategori === 'Saldo awal';
+      return '<tr' + (sa ? ' class="baris-ringkasan"' : '') + '><td>' + tglPanjang(x.tgl) + '</td><td style="white-space:normal;min-width:180px">' + e(x.ket) + '</td><td>' + e(x.kategori) + '</td><td class="angka masuk">' + (!sa && x.jenis === 'masuk' ? rp(x.jumlah) : '—') + '</td><td class="angka keluar">' + (!sa && x.jenis === 'keluar' ? rp(x.jumlah) : '—') + '</td><td class="angka"><b>' + rp(r.saldo) + '</b></td></tr>';
+    }).join('') + '</tbody></table></div>' : kosong('Belum ada transaksi pada periode ini.', 'kas');
+    return h;
+  }
+  function cetakLaporan(buku) {
+    buku = buku || 'rt';
+    var batas = batasPeriodeLaporan(), h = hitungLaporan(buku, batas.dari, batas.sampai);
+    var labelPeriode = laporanPeriode.mode === 'bulan' ? namaBulan(laporanPeriode.bulan) : laporanPeriode.mode === 'tahun' ? 'Tahun ' + laporanPeriode.tahun : 'Semua periode';
+    $('#cetak').innerHTML = '<div class="laporan-cetak"><h1>Laporan Kas Utama — ' + e(labelBuku(buku)) + '</h1><p>Periode: ' + e(labelPeriode) + ' · Dicetak ' + tglPanjang(hariIni()) + '</p>' +
+      '<table><thead><tr><th>Tanggal</th><th>Keterangan</th><th>Kategori</th><th class="angka">Masuk</th><th class="angka">Keluar</th><th class="angka">Saldo</th></tr></thead><tbody>' + h.baris.map(function (r) {
+        var x = r.x, sa = x.kategori === 'Saldo awal';
+        return '<tr><td>' + e(x.tgl) + '</td><td>' + e(x.ket) + '</td><td>' + e(x.kategori) + '</td><td class="angka">' + (!sa && x.jenis === 'masuk' ? rp(x.jumlah) : '—') + '</td><td class="angka">' + (!sa && x.jenis === 'keluar' ? rp(x.jumlah) : '—') + '</td><td class="angka">' + rp(r.saldo) + '</td></tr>';
+      }).join('') + '</tbody></table>' +
+      '<table class="ringkasan-cetak"><tbody><tr><td>Saldo awal periode</td><td class="angka">' + rp(h.saldoAwalPeriode) + '</td></tr><tr><td>Total masuk periode</td><td class="angka">' + rp(h.masukPeriode) + '</td></tr><tr><td>Total keluar periode</td><td class="angka">' + rp(h.keluarPeriode) + '</td></tr><tr><td><b>Saldo akhir</b></td><td class="angka"><b>' + rp(h.saldoAkhir) + '</b></td></tr></tbody></table></div>';
+    window.print();
+  }
+  function pascaLaporan(buku) {
+    gambarLaporan(buku);
+    $('#periodeMode').addEventListener('change', function () {
+      laporanPeriode.mode = this.value;
+      $('#periodeBulanWadah').hidden = this.value !== 'bulan';
+      $('#periodeTahunWadah').hidden = this.value !== 'tahun';
+      gambarLaporan(buku);
+    });
+    $('#periodeBulan').addEventListener('change', function () { laporanPeriode.bulan = this.value; gambarLaporan(buku); });
+    $('#periodeTahun').addEventListener('change', function () { laporanPeriode.tahun = this.value; gambarLaporan(buku); });
+    $('#btnLaporanCsv').addEventListener('click', function () { eksporLaporanKas(false, buku); });
+    $('#btnLaporanCetak').addEventListener('click', function () { cetakLaporan(buku); });
+  }
+  HAL.laporanPasca = function () { pascaLaporan('rt'); };
+  HAL['laporan-rwPasca'] = function () { pascaLaporan('rw'); };
 
   // --- Info (pengumuman & agenda)
   /* T6.1.3: satu kotak cari menyaring dua daftar (Pengumuman + Agenda)
@@ -1487,6 +2577,45 @@
        bertoken; pengurus biasa tidak melihat bagian ini. */
     var sAtur = sesi() || {};
     var bolehKartuAwal = !DEMO && (sAtur.peran === 'admin_rt' || sAtur.peran === 'admin_rw' || sAtur.peran === 'superadmin');
+    /* T7.5 (RT-9): kartu keuangan RT hanya untuk peran RT (admin_rw
+       tidak melihat keuangan RT). Nominal diubah lewat riwayat nominal
+       (berlaku mulai bulan dipilih, Q10); saldo awal 1 baris berlog.
+       T7.6 (RW-4): sesi buku RW (admin_rw, pengurus RW, Superadmin
+       wilayah RW dipilih) melihat kartu keuangan RW — hanya saldo
+       awal kas RW, tanpa field nominal iuran. */
+    var jenisAtur = jenisWilayahSesi();
+    var bolehKeuanganRT = (DEMO || sAtur.peran === 'superadmin' || sAtur.peran === 'admin_rt' || sAtur.peran === 'pengurus') && jenisAtur !== 'rw';
+    var bolehKeuanganRW = jenisAtur === 'rw';
+    var saRT = barisSaldoAwalRT();
+    var saRW = barisSaldoAwal('rw');
+    var keuanganHtml = bolehKeuanganRT
+      ? '<section class="kartu" id="kartuKeuanganRT"><h2>Keuangan ' + e(namaRT()) + '</h2>' +
+        '<p style="color:var(--redup);font-size:13px;margin:0 0 12px">Nominal berlaku bulan ini: <b>' + rp(nominalBerlaku(bulanKey())) + '</b>. Nominal baru hanya berlaku untuk bulan yang dipilih dan sesudahnya; tagihan dan tunggakan bulan lama tetap memakai nominal lama.</p>' +
+        '<form id="fNominal"><div class="form-grid">' +
+        bid('nNominal', 'Nominal baru (Rp)', '<input id="nNominal" name="nominal" inputmode="numeric" placeholder="30.000">') +
+        bid('nBerlaku', 'Berlaku mulai bulan', '<input id="nBerlaku" name="berlaku" type="month" value="' + e(geserBulan(bulanKey(), 1)) + '">') + '</div>' +
+        '<p id="galatNominal" role="alert" style="color:var(--bahaya);font-weight:700;margin:0 0 12px"></p>' +
+        '<button class="btn" type="submit">' + ik('cek') + 'Simpan nominal baru</button></form>' +
+        '<h3 style="margin:18px 0 10px">Riwayat nominal</h3><div id="riwayatNominal"></div>' +
+        '<h3 style="margin:18px 0 10px">Saldo awal kas</h3>' +
+        '<p id="infoSaldoAwal" style="color:var(--redup);font-size:13px;margin:0 0 12px">' + (saRT ? 'Saldo awal sekarang: <b>' + rp(saRT.jumlah) + '</b> per ' + tglPanjang(saRT.tgl) + '. Isi lagi untuk koreksi (tercatat di log, tidak dobel).' : 'Belum ada saldo awal. Isi 1 baris saldo awal bertanggal mulai, berlog — bukan mengarang riwayat transaksi lama.') + '</p>' +
+        '<form id="fSaldoAwal"><div class="form-grid">' +
+        bid('saJumlah', 'Saldo awal (Rp)', '<input id="saJumlah" name="jumlah" inputmode="numeric" value="' + (saRT ? Number(saRT.jumlah).toLocaleString('id-ID') : '') + '" placeholder="500.000">') +
+        bid('saTgl', 'Tanggal mulai', '<input id="saTgl" name="tgl" type="date" value="' + e(saRT ? saRT.tgl : hariIni()) + '">') + '</div>' +
+        '<p id="galatSaldoAwal" role="alert" style="color:var(--bahaya);font-weight:700;margin:0 0 12px"></p>' +
+        '<button class="btn" type="submit">' + ik('cek') + (saRT ? 'Koreksi saldo awal' : 'Simpan saldo awal') + '</button></form></section>'
+      : '';
+    var keuanganRwHtml = bolehKeuanganRW
+      ? '<section class="kartu" id="kartuKeuanganRW"><h2>Keuangan ' + e(namaRW()) + '</h2>' +
+        '<p style="color:var(--redup);font-size:13px;margin:0 0 12px">Panel RW hanya mengelola kas RW — tidak ada iuran dan tidak ada nominal iuran di sini. Saldo awal diisi 1 baris berlog; koreksi mengubah baris yang sama.</p>' +
+        '<h3 style="margin:0 0 10px">Saldo awal kas RW</h3>' +
+        '<p id="infoSaldoAwalRW" style="color:var(--redup);font-size:13px;margin:0 0 12px">' + (saRW ? 'Saldo awal sekarang: <b>' + rp(saRW.jumlah) + '</b> per ' + tglPanjang(saRW.tgl) + '. Isi lagi untuk koreksi (tercatat di log, tidak dobel).' : 'Belum ada saldo awal. Isi 1 baris saldo awal bertanggal mulai, berlog — bukan mengarang riwayat transaksi lama.') + '</p>' +
+        '<form id="fSaldoAwalRW"><div class="form-grid">' +
+        bid('saRwJumlah', 'Saldo awal (Rp)', '<input id="saRwJumlah" name="jumlah" inputmode="numeric" value="' + (saRW ? Number(saRW.jumlah).toLocaleString('id-ID') : '') + '" placeholder="300.000">') +
+        bid('saRwTgl', 'Tanggal mulai', '<input id="saRwTgl" name="tgl" type="date" value="' + e(saRW ? saRW.tgl : hariIni()) + '">') + '</div>' +
+        '<p id="galatSaldoAwalRW" role="alert" style="color:var(--bahaya);font-weight:700;margin:0 0 12px"></p>' +
+        '<button class="btn" type="submit">' + ik('cek') + (saRW ? 'Koreksi saldo awal' : 'Simpan saldo awal') + '</button></form></section>'
+      : '';
     var kartuAwalHtml = bolehKartuAwal
       ? '<form class="kartu" id="fKartuAwal"><h2>Kartu awal wilayah</h2>' +
         '<p style="color:var(--redup);font-size:13px;margin:0 0 12px">Nama, deskripsi, dan gambar yang tampil di halaman publik wilayah Anda. Kosongkan nama/deskripsi untuk memakai tampilan bawaan.</p>' +
@@ -1504,9 +2633,12 @@
       bid('pKel', 'Kelurahan / desa', '<input id="pKel" name="kelurahan" value="' + e(p.kelurahan) + '">') + bid('pKec', 'Kecamatan', '<input id="pKec" name="kecamatan" value="' + e(p.kecamatan) + '">') +
       bid('pKota', 'Kota / kabupaten', '<input id="pKota" name="kota" value="' + e(p.kota) + '">') + bid('pProv', 'Provinsi', '<input id="pProv" name="provinsi" value="' + e(p.provinsi) + '">') + '</div>' +
       bid('pAlamat', 'Alamat sekretariat', '<input id="pAlamat" name="alamat" value="' + e(p.alamat) + '">') +
-      '<div class="form-grid">' + bid('pIuran', 'Iuran per bulan (Rp)', '<input id="pIuran" name="iuran" inputmode="numeric" value="' + e(p.iuran) + '">') + bid('pMulai', 'Iuran dihitung sejak', '<input id="pMulai" name="iuranMulai" type="month" value="' + e(p.iuranMulai) + '">') + '</div>' +
+      /* T7.9 (PRD Bab 5 L2 + RW-4): sesi buku RW tidak melihat field
+         nominal iuran RT di form identitas; sesi RT/Superadmin wilayah
+         RT tidak berubah. */
+      (jenisAtur === 'rw' ? '' : '<div class="form-grid">' + bid('pIuran', 'Iuran per bulan (Rp)', '<input id="pIuran" name="iuran" inputmode="numeric" value="' + e(nominalBerlaku(bulanKey())) + '">', 'Nominal berlaku bulan ini. Ubah untuk bulan depan lewat kartu Keuangan di bawah.') + bid('pMulai', 'Iuran dihitung sejak', '<input id="pMulai" name="iuranMulai" type="month" value="' + e(p.iuranMulai) + '">') + '</div>') +
       bid('pBayar', 'Cara bayar (muncul di pesan pengingat)', '<textarea id="pBayar" name="caraBayar">' + e(p.caraBayar) + '</textarea>') +
-      '<button class="btn" type="submit">' + ik('cek') + 'Simpan identitas</button></form>' +
+      '<button class="btn" type="submit">' + ik('cek') + 'Simpan identitas</button></form>' + keuanganHtml + keuanganRwHtml +
       '<section class="kartu"><h2>Pengurus <button class="btn btn-garis btn-kecil" id="tambahPengurus">' + ik('tambah') + 'Tambah</button></h2>' +
       '<div class="alat"><div class="cari">' + ik('cari') + '<label class="sr" for="cariPengurusLokal">Cari pengurus</label><input id="cariPengurusLokal" type="search" placeholder="Cari nama / jabatan pengurus…" value="' + e(saringPengaturan.pengurus) + '"></div></div>' +
       '<div id="daftarPengurus"></div><p id="pengurusKosongCari" style="color:var(--redup)" hidden></p><button class="btn" id="simpanPengurus" style="margin-top:12px">' + ik('cek') + 'Simpan pengurus</button></section>' +
@@ -1569,9 +2701,77 @@
       return { id: b.dataset.telpId || idBaru('tp'), nama: $('[name=nama]', b).value.trim(), nomor: String($('[name=nomor]', b).value).replace(/\D/g, ''), ket: $('[name=ket]', b).value.trim(), jenis: $('[name=jenis]', b).value === 'lokal' ? 'lokal' : 'nasional' };
     });
   }
+  function gambarRiwayatNominal() {
+    var wadah = $('#riwayatNominal'); if (!wadah) return;
+    var r = (D.riwayatNominal || []).slice().sort(function (a, b) { return String(a.berlaku).localeCompare(String(b.berlaku)); });
+    wadah.innerHTML = r.length ? '<div class="tabel-wadah" tabindex="0" aria-label="Riwayat nominal iuran, dapat digeser ke samping"><table><thead><tr><th>Berlaku mulai</th><th class="angka">Nominal per bulan</th><th>Keterangan</th></tr></thead><tbody>' + r.map(function (x) {
+      var ket = String(x.berlaku) <= bulanKey() && nominalBerlaku(bulanKey()) === (Number(x.nominal) || 0) ? 'Berlaku sekarang' : String(x.berlaku) > bulanKey() ? 'Belum berlaku' : 'Nominal lama';
+      return '<tr><td>' + namaBulan(x.berlaku) + '</td><td class="angka">' + rp(x.nominal) + '</td><td>' + ket + '</td></tr>';
+    }).join('') + '</tbody></table></div>' : kosong('Belum ada riwayat nominal.', 'iuran');
+  }
   HAL.pengaturanPasca = function () {
     gambarPengurus();
     gambarTelp();
+    gambarRiwayatNominal();
+    /* T7.5 (RT-9): nominal baru lewat tambahRiwayatNominal (Q10
+       menolak berlaku surut yang sudah ada pembayaran); saldo awal
+       1 baris berlog — koreksi mengubah baris yang sama, tidak dobel. */
+    var fNominal = $('#fNominal');
+    if (fNominal) fNominal.addEventListener('submit', function (ev) {
+      ev.preventDefault();
+      var galat = $('#galatNominal'), nom = Math.floor(Number(fNominal.nominal.value.replace(/\D/g, '')) || 0), berlaku = fNominal.berlaku.value;
+      if (!nom || nom <= 0) { galat.textContent = 'Nominal harus lebih dari 0.'; fNominal.nominal.focus(); return; }
+      if (!bulanValidV7(berlaku)) { galat.textContent = 'Bulan berlaku tidak valid.'; fNominal.berlaku.focus(); return; }
+      var hasil = tambahRiwayatNominal(berlaku, nom);
+      if (!hasil.ok) { galat.textContent = hasil.pesan; return; }
+      catatLog('ubah_nominal', 'Nominal iuran ' + rp(nom) + ' berlaku mulai ' + namaBulan(berlaku));
+      toast('Nominal ' + rp(nom) + ' berlaku mulai ' + namaBulan(berlaku)); render();
+    });
+    var fSaldoAwal = $('#fSaldoAwal');
+    if (fSaldoAwal) fSaldoAwal.addEventListener('submit', function (ev) {
+      ev.preventDefault();
+      var galat = $('#galatSaldoAwal'), n = Math.floor(Number(fSaldoAwal.jumlah.value.replace(/\D/g, '')) || 0), tgl = fSaldoAwal.tgl.value || hariIni();
+      if (!n || n <= 0) { galat.textContent = 'Saldo awal harus lebih dari 0.'; fSaldoAwal.jumlah.focus(); return; }
+      if (!tglValidV7(tgl)) { galat.textContent = 'Tanggal tidak valid.'; fSaldoAwal.tgl.focus(); return; }
+      if (tgl > hariIni()) { galat.textContent = 'Tanggal tidak boleh di masa depan.'; fSaldoAwal.tgl.focus(); return; }
+      var sa = barisSaldoAwalRT();
+      if (sa) {
+        konfirmasi('Koreksi saldo awal?', 'Saldo awal ' + namaRT() + ' diubah dari ' + rp(sa.jumlah) + ' (' + tglPanjang(sa.tgl) + ') menjadi ' + rp(n) + ' (' + tglPanjang(tgl) + '). Baris yang sama diubah dan tercatat di log — tidak dibuat baris baru.', 'Koreksi saldo awal', function () {
+          catatLog('koreksi_saldo_awal', 'Saldo awal dikoreksi ' + rp(sa.jumlah) + ' -> ' + rp(n) + ' per ' + tgl);
+          sa.jumlah = n; sa.tgl = tgl; sa.jenis = 'masuk';
+          simpan(); render(); toast('Saldo awal dikoreksi menjadi ' + rp(n));
+        }, true);
+      } else {
+        D.kas = D.kas || [];
+        D.kas.push({ id: idBaru('ks'), tgl: tgl, jenis: 'masuk', kategori: 'Saldo awal', ket: 'Saldo awal kas ' + namaRT(), jumlah: n, wilayah: 'rt', wilayahId: wilayahSesiAman() });
+        catatLog('saldo_awal', 'Saldo awal ' + rp(n) + ' per ' + tgl);
+        simpan(); render(); toast('Saldo awal ' + rp(n) + ' disimpan');
+      }
+    });
+    /* T7.6 (RW-4): saldo awal kas RW — pola sama dengan RT: 1 baris
+       buku 'rw' berlog; koreksi lewat konfirmasi mengubah baris yang
+       sama, tidak dobel. Tanpa field nominal iuran. */
+    var fSaldoAwalRW = $('#fSaldoAwalRW');
+    if (fSaldoAwalRW) fSaldoAwalRW.addEventListener('submit', function (ev) {
+      ev.preventDefault();
+      var galat = $('#galatSaldoAwalRW'), n = Math.floor(Number(fSaldoAwalRW.jumlah.value.replace(/\D/g, '')) || 0), tgl = fSaldoAwalRW.tgl.value || hariIni();
+      if (!n || n <= 0) { galat.textContent = 'Saldo awal harus lebih dari 0.'; fSaldoAwalRW.jumlah.focus(); return; }
+      if (!tglValidV7(tgl)) { galat.textContent = 'Tanggal tidak valid.'; fSaldoAwalRW.tgl.focus(); return; }
+      if (tgl > hariIni()) { galat.textContent = 'Tanggal tidak boleh di masa depan.'; fSaldoAwalRW.tgl.focus(); return; }
+      var sa = barisSaldoAwal('rw');
+      if (sa) {
+        konfirmasi('Koreksi saldo awal?', 'Saldo awal ' + namaRW() + ' diubah dari ' + rp(sa.jumlah) + ' (' + tglPanjang(sa.tgl) + ') menjadi ' + rp(n) + ' (' + tglPanjang(tgl) + '). Baris yang sama diubah dan tercatat di log — tidak dibuat baris baru.', 'Koreksi saldo awal', function () {
+          catatLog('koreksi_saldo_awal', 'Saldo awal kas RW dikoreksi ' + rp(sa.jumlah) + ' -> ' + rp(n) + ' per ' + tgl);
+          sa.jumlah = n; sa.tgl = tgl; sa.jenis = 'masuk';
+          simpan(); render(); toast('Saldo awal kas RW dikoreksi menjadi ' + rp(n));
+        }, true);
+      } else {
+        D.kas = D.kas || [];
+        D.kas.push({ id: idBaru('ks'), tgl: tgl, jenis: 'masuk', kategori: 'Saldo awal', ket: 'Saldo awal kas ' + namaRW(), jumlah: n, wilayah: 'rw', wilayahId: wilayahSesiAman() });
+        catatLog('saldo_awal', 'Saldo awal kas RW ' + rp(n) + ' per ' + tgl);
+        simpan(); render(); toast('Saldo awal kas RW ' + rp(n) + ' disimpan');
+      }
+    });
     /* Kartu awal wilayah (T6.1.4): muat baris wilayah sesi dari server,
        isi formulir + pratinjau gambar sekarang, simpan lewat
        ubah_wilayah bertoken. Param lama dikirim sesuai nilai baris
@@ -1651,9 +2851,31 @@
     (D.telpPenting || []).forEach(function (t) { if (t.id) telpIdTersimpan[t.id] = true; });
     $('#fIdentitas').addEventListener('submit', function (ev) {
       ev.preventDefault(); var f = ev.target;
-      ['rt', 'rw', 'kelurahan', 'kecamatan', 'kota', 'provinsi', 'alamat', 'iuranMulai', 'caraBayar'].forEach(function (k) { D.pengaturan[k] = f[k].value.trim(); });
-      D.pengaturan.iuran = Number(String(f.iuran.value).replace(/\D/g, '')) || 0;
-      simpan(); toast('Identitas RT disimpan'); render();
+      /* T7.9 (PRD Bab 5 L2 + RW-4): sesi buku RW tidak punya field
+         nominal/mulai di form ini — lewati handler nominal/mulai saat
+         simpan (tanpa tambahRiwayatNominal, tanpa mengubah
+         iuranMulai/pengaturan.iuran). Sesi RT tidak berubah. */
+      var sesiRW = jenisWilayahSesi() === 'rw';
+      ['rt', 'rw', 'kelurahan', 'kecamatan', 'kota', 'provinsi', 'alamat', 'caraBayar'].forEach(function (k) { D.pengaturan[k] = f[k].value.trim(); });
+      if (!sesiRW && f.iuranMulai) D.pengaturan.iuranMulai = f.iuranMulai.value.trim();
+      /* T7.5 (RT-9/Q10): nominal di form identitas tidak lagi menimpa
+         pengaturan.iuran diam-diam. Bila diubah, ia masuk riwayat
+         nominal berlaku bulan ini; bila bulan ini sudah ada pembayaran
+         (ditolak Q10), nominal lama dipertahankan dan bendahara
+         diarahkan ke kartu Keuangan untuk bulan berikutnya. */
+      var pesanNominal = '';
+      if (!sesiRW && f.iuran) {
+        var nomBaru = Math.floor(Number(String(f.iuran.value).replace(/\D/g, '')) || 0);
+        if (nomBaru > 0 && nomBaru !== nominalBerlaku(bulanKey())) {
+          var hasilNom = tambahRiwayatNominal(bulanKey(), nomBaru);
+          if (hasilNom.ok) catatLog('ubah_nominal', 'Nominal iuran ' + rp(nomBaru) + ' berlaku mulai ' + namaBulan(bulanKey()));
+          else pesanNominal = hasilNom.pesan;
+        }
+      }
+      simpan();
+      if (pesanNominal) toast('Identitas disimpan. Nominal tidak diubah: ' + pesanNominal, 'bahaya');
+      else toast('Identitas RT disimpan');
+      render();
     });
     $('#tambahPengurus').addEventListener('click', function () { saringPengaturan.pengurus = ''; var cp = $('#cariPengurusLokal'); if (cp) cp.value = ''; D.pengurus = bacaPengurus(); D.pengurus.push({ jabatan: '', nama: '', wa: '' }); gambarPengurus(); $('#daftarPengurus [data-pengurus]:last-child input').focus(); });
     $('#daftarPengurus').addEventListener('click', function (ev) { var b = ev.target.closest('[data-hapus-pengurus]'); if (b) { D.pengurus = bacaPengurus(); D.pengurus.splice(+b.dataset.hapusPengurus, 1); gambarPengurus(); } });
@@ -2342,6 +3564,20 @@
      penegakan sesungguhnya ada DI DALAM fungsi server. */
   function peranSesi() { var s = sesi(); return (s && s.peran) || ''; }
   function wilayahSesi() { var s = sesi(); return (s && s.wilayah_id) || ''; }
+  /* T7.6 (PRD 5 L2-L4): jenis wilayah sesi menentukan buku keuangan
+     yang boleh dilihat. admin_rw selalu RW, admin_rt selalu RT;
+     pengurus dan Superadmin mengikuti jenis baris wilayah sesi
+     (Superadmin: wilayah yang dipilih di pemilih wilayah, yang
+     memang tersimpan sebagai wilayah_id sesi). '' = belum diketahui
+     (daftar wilayah belum termuat / tanpa sesi). */
+  function jenisWilayahSesi() {
+    var s = sesi(); if (!s) return '';
+    if (s.peran === 'admin_rw') return 'rw';
+    if (s.peran === 'admin_rt') return 'rt';
+    var w = cariWilayah(s.wilayah_id);
+    if (w) return w.jenis === 'rw' ? 'rw' : 'rt';
+    return s.wilayah_jenis === 'rw' ? 'rw' : s.wilayah_jenis === 'rt' ? 'rt' : '';
+  }
   function labelWilayahSesi() { var w = cariWilayah(wilayahSesi()); return w ? labelWilayah(w) : (wilayahSesi() || '-'); }
   /* Format pesan WA reset PIN (disetujui Masdan 24 Nov 2026): dikirim dari
      WA masing-masing, gratis, BUKAN WA Business API. */
@@ -3473,11 +4709,68 @@
   function unduh(nama, isi, tipe) { var a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([isi], { type: tipe })); a.download = nama; document.body.appendChild(a); a.click(); setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 500); }
   function bacaBerkas(input, lalu) { var f = input.files[0]; if (!f) return; var r = new FileReader(); r.onload = function () { lalu(String(r.result)); input.value = ''; }; r.readAsText(f); }
   var KOLOM_WARGA = ['no_kk', 'alamat', 'status', 'wa', 'nama', 'nik', 'hubungan', 'jk', 'tempat_lahir', 'tgl_lahir', 'agama', 'status_kawin', 'pekerjaan'];
+  /* T7.5 (RT-8, PRD 8A/8C, Q8 terkunci): ekspor kas lama diganti
+     bentuk Laporan Kas Utama supaya tidak ada dua bentuk bertentangan.
+     Kolom tanggal,keterangan,kategori,masuk,keluar,saldo,sumber,ref +
+     baris kosong + blok RINGKASAN terpisah (4 angka). Nilai ringkasan
+     ditulis di kolom sesuai header (masuk di kolom masuk, keluar di
+     kolom keluar, saldo di kolom saldo). Nama berkas menyebut wilayah
+     + tanggal unduh. Tanpa argumen = semua periode buku RT. */
+  /* T7.6: wilayah = buku yang diekspor ('rt' bawaan; 'rw' untuk
+     Laporan Kas Utama RW) — hitungan yang sama dengan layar
+     (hitungLaporan), nama berkas menyebut buku supaya file RT dan
+     RW tidak tertukar. */
+  function eksporLaporanKas(semuaPeriode, wilayah) {
+    wilayah = wilayah || 'rt';
+    var batas = semuaPeriode ? { dari: '', sampai: '' } : batasPeriodeLaporan(), h = hitungLaporan(wilayah, batas.dari, batas.sampai), b = [];
+    b.push(['tanggal', 'keterangan', 'kategori', 'masuk', 'keluar', 'saldo', 'sumber', 'ref']);
+    h.baris.forEach(function (r) {
+      var x = r.x, sa = x.kategori === 'Saldo awal';
+      b.push([x.tgl, x.ket, x.kategori, !sa && x.jenis === 'masuk' ? x.jumlah : '', !sa && x.jenis === 'keluar' ? x.jumlah : '', r.saldo, sumberKas(x), x.ref || '']);
+    });
+    b.push([]);
+    b.push(['RINGKASAN LAPORAN KAS UTAMA - ' + labelBuku(wilayah)]);
+    b.push(['Saldo awal periode', '', '', '', '', h.saldoAwalPeriode, '', '']);
+    b.push(['Total masuk periode', '', '', h.masukPeriode, '', '', '', '']);
+    b.push(['Total keluar periode', '', '', '', h.keluarPeriode, '', '', '']);
+    b.push(['Saldo akhir', '', '', '', '', h.saldoAkhir, '', '']);
+    var slugWilayah = (wilayah === 'rw' ? 'rw' + D.pengaturan.rw : 'rt' + D.pengaturan.rt + '-rw' + D.pengaturan.rw).toLowerCase().replace(/[^a-z0-9-]/g, '');
+    unduh('laporan-kas-utama-' + slugWilayah + '-' + hariIni() + '.csv', keCSV(b), 'text/csv;charset=utf-8'); toast('Laporan kas utama diunduh');
+  }
   function eksporCSV(jenis) {
     var b = [];
     if (jenis === 'warga') { b.push(KOLOM_WARGA); D.kk.forEach(function (k) { k.anggota.forEach(function (a) { b.push([k.noKK, k.alamat, k.status, k.wa, a.nama, a.nik, a.hubungan, a.jk, a.tempatLahir, a.tglLahir, a.agama, a.kawin, a.pekerjaan]); }); }); }
-    if (jenis === 'kas') { b.push(['tanggal', 'jenis', 'kategori', 'keterangan', 'jumlah']); D.kas.slice().sort(function (x, y) { return x.tgl.localeCompare(y.tgl); }).forEach(function (x) { b.push([x.tgl, x.jenis, x.kategori, x.ket, x.jumlah]); }); }
-    if (jenis === 'iuran') { var bln = bulanTagihan(); b.push(['kepala_keluarga', 'alamat'].concat(bln).concat(['tunggakan_bulan', 'tunggakan_rp'])); D.kk.forEach(function (k) { var t = tunggakan(k); b.push([k.kepala, k.alamat].concat(bln.map(function (x) { return D.iuran[x] && D.iuran[x][k.id] ? 'lunas ' + D.iuran[x][k.id] : ''; })).concat([t.length, t.length * D.pengaturan.iuran])); }); }
+    /* T7.6: tombol CSV kas mengikuti buku sesi (sesi RW mengekspor
+       buku RW, bukan buku RT); 'kas-rw' dari layar Kas RW. */
+    if (jenis === 'kas') { eksporLaporanKas(true, jenisWilayahSesi() === 'rw' ? 'rw' : 'rt'); return; }
+    if (jenis === 'kas-rw') { eksporLaporanKas(true, 'rw'); return; }
+    if (jenis === 'iuran') {
+      /* T7.3 RT-5 / PRD 8B: bentuk contoh-laporan-iuran.csv — per KK
+         status+sisa per bulan, total_sisa_tunggakan, tanggal bayar
+         terakhir, ditutup baris TOTAL TERKUMPUL dari pembayaran nyata. */
+      var bln = bulanTagihan();
+      var kunciBulan = function (x) { return BULAN[+x.slice(5) - 1].slice(0, 3).toLowerCase() + '_' + x.slice(0, 4); };
+      var labelStatus = function (st) { return st === 'lunas' ? 'Lunas' : st === 'sebagian' ? 'Sebagian' : 'Belum'; };
+      var kepala = ['keluarga'];
+      bln.forEach(function (x) { kepala.push(kunciBulan(x) + '_status', kunciBulan(x) + '_sisa'); });
+      kepala.push('total_sisa_tunggakan', 'tanggal_bayar_terakhir');
+      b.push(kepala);
+      D.kk.forEach(function (k) {
+        var baris = [k.kepala];
+        bln.forEach(function (x) {
+          var r = barisBulanKK(k, x);
+          baris.push(r ? labelStatus(r.status) : '', r ? r.sisa : '');
+        });
+        baris.push(Math.max(sisaKK(k), 0), tglBayarTerakhir(k.id));
+        b.push(baris);
+      });
+      var total = ['TOTAL TERKUMPUL (uang nyata per bulan tagihan)'];
+      bln.forEach(function (x) { total.push(terkumpulPerBulan(x), ''); });
+      total.push(totalTunggakan(), '');
+      b.push(total);
+      var slugWilayah = ('rt' + D.pengaturan.rt + '-rw' + D.pengaturan.rw).toLowerCase().replace(/[^a-z0-9-]/g, '');
+      unduh('laporan-iuran-' + slugWilayah + '-' + hariIni() + '.csv', keCSV(b), 'text/csv;charset=utf-8'); toast('CSV iuran diunduh'); return;
+    }
     unduh(jenis + '-rt-' + hariIni() + '.csv', keCSV(b), 'text/csv;charset=utf-8'); toast('CSV ' + jenis + ' diunduh');
   }
   document.addEventListener('click', function (ev) { var c = ev.target.closest('[data-csv]'); if (c) eksporCSV(c.dataset.csv); });
@@ -3505,7 +4798,9 @@
     if (i('jumlah') < 0 || i('tanggal') < 0) { toast('Butuh kolom tanggal & jumlah', 'bahaya'); return; }
     r.slice(1).forEach(function (s) {
       var jml = Number(String(s[i('jumlah')] || '').replace(/[^\d]/g, '')); if (!jml) return;
-      D.kas.push({ id: idBaru('ks'), tgl: (s[i('tanggal')] || hariIni()).trim(), jenis: /keluar/i.test(s[i('jenis')] || '') ? 'keluar' : 'masuk', kategori: (s[i('kategori')] || 'Lainnya').trim(), ket: (s[i('keterangan')] || '-').trim(), jumlah: jml }); n++;
+      /* T7.5 (PRD 8C): impor kas lama masuk sebagai baris manual buku
+         RT dan tidak pernah membuat pembayaran/status lunas. */
+      D.kas.push({ id: idBaru('ks'), tgl: (s[i('tanggal')] || hariIni()).trim(), jenis: /keluar/i.test(s[i('jenis')] || '') ? 'keluar' : 'masuk', kategori: (s[i('kategori')] || 'Lainnya').trim(), ket: (s[i('keterangan')] || '-').trim(), jumlah: jml, wilayah: 'rt', wilayahId: wilayahSesiAman() }); n++;
     });
     simpan(); render(); toast(n + ' transaksi kas diimpor');
   }

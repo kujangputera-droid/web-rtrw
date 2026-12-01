@@ -59,6 +59,12 @@ window.buatDataContoh = function () {
     return { id: 'kk' + (i + 1), noKK: '32730502' + String(10 + i).padStart(2, '0') + String(4000 + i * 37).padStart(6, '0'), kepala: k[0], alamat: k[2], status: k[3], wa: '62812000' + String(1100 + i * 7), anggota: anggota, dibuat: tgl(-8, 1) };
   });
 
+  /* Contoh field v7 per KK (opsional): bulanMulai = bulan pertama KK ditagih
+     ('YYYY-MM'); boleh lebih awal dari tanggal dibuat untuk tunggakan awal
+     sebelum web dipakai. bulanNunggakAwal = bulan yang sama, atau jumlah
+     bulan nunggak sebelum KK dibuat. kk1 di bawah netral (= iuranMulai). */
+  kk[0].bulanMulai = bk(-5);
+
   // Iuran 6 bulan terakhir. Beberapa KK sengaja menunggak supaya fitur pengingat terlihat.
   var iuran = {}, nominal = 50000;
   var penunggak = { kk4: 3, kk7: 2, kk10: 1, kk13: 4 };
@@ -114,7 +120,19 @@ window.buatDataContoh = function () {
       { jabatan: 'Bendahara', nama: 'Yuni Kartika', wa: '6281200001128' },
       { jabatan: 'Sie Keamanan', nama: 'Eko Prasetyo', wa: '6281200001170' }
     ],
+    /* Struktur keuangan v7 (PRD-v7 9A): pembayaran = 1 transaksi uang per KK
+       {id, kkId, jenis:'iuran'|'tarikan', tarikanId?, jumlah, tgl, ket,
+       alokasi:[{bulan,jumlah}], kredit, wilayah, wilayahId, kasId, ref,
+       batal, sumber, dibuat}; tarikan = {id, nama, targetPerKK|null,
+       tglMulai, status:'terbuka'|'ditutup', ket, wilayah};
+       riwayatNominal = [{berlaku:'YYYY-MM', nominal}] per wilayah RT.
+       Di data contoh pembayaran sengaja kosong: migrasi() di app.js
+       menurunkan pembayaran dari iuran+kas lama di atas (sekali jalan,
+       ditandai versiKeuangan=7), sama seperti data pengguna v6.1. */
     kk: kk, iuran: iuran, kas: kas, info: info,
+    pembayaran: [], tarikan: [],
+    riwayatNominal: [{ berlaku: bk(-5), nominal: nominal }],
+    kategoriTambahan: [], logMigrasi: [],
     usaha: [
       { id: 'us1', nama: 'Warung Makan Bu Siti (Contoh)', pemilik: 'Siti Aminah', kkId: 'kk1', jenis: 'Makanan & Minuman', wa: '6281200001100', alamat: 'Blok A No. 1', jam: '07:00–17:00', ket: 'Contoh: menerima pesanan nasi kotak.', aktif: true, dibuat: tgl(0, 1) },
       { id: 'us2', nama: 'Jasa Cuci Motor (Contoh)', pemilik: 'Agus Pratama', kkId: 'kk2', jenis: 'Jasa', wa: '6281200001107', alamat: 'Blok A No. 3', jam: '08:00–16:00', ket: 'Contoh: cuci motor dan ganti oli.', aktif: true, dibuat: tgl(0, 1) },

@@ -22,6 +22,17 @@
   --p-oranye: color-mix(in srgb, var(--tema-aksen) 20%, var(--permukaan));
   --p-kuning: color-mix(in srgb, #f4c443 32%, var(--permukaan));
   --p-ungu: color-mix(in srgb, #8f7ff0 22%, var(--permukaan));
+  /* T7.3 keuangan v7 (SISTEM-DESAIN-V7 4A): status Sebagian memakai token
+     peringatan yang sudah ada (pastel kuning #f4c443). Rumus teks menyalin
+     .langkah.p-kuning .langkah-ikon; kedua mode mengikuti --p-kuning dan
+     --teks yang sudah berganti di mode gelap, tanpa override terpisah. */
+  --peringatan-latar: var(--p-kuning);
+  --peringatan-teks: color-mix(in srgb, #f4c443 30%, var(--teks));
+  /* T7.7 grafik kas (SISTEM-DESAIN-V7 4C): batang masuk terang memakai
+     --tema-utama (6,02:1 lolos grafis); mode gelap diganti
+     --utama-teks di override bawah karena hijau solid di panel gelap
+     hanya 2,73:1 (gagal ambang grafis 3:1). */
+  --grafik-masuk: var(--tema-utama);
   --r: var(--tema-radius); --r-kecil: calc(var(--tema-radius) * .6); --r-besar: calc(var(--tema-radius) * 1.6);
   /* T1 PRD portal-rtrw: skala tipografi 48/32/20/16, isi 16px, tinggi baris 1.5. Warna bawaan template dulu. */
   --fs-48: 48px; --fs-32: 32px; --fs-20: 20px; --fs-16: 16px; --lh-isi: 1.5;
@@ -41,6 +52,7 @@
   --p-oranye: color-mix(in srgb, var(--tema-aksen) 20%, var(--permukaan));
   --p-kuning: color-mix(in srgb, #f4c443 16%, var(--permukaan));
   --p-ungu: color-mix(in srgb, #8f7ff0 20%, var(--permukaan));
+  --grafik-masuk: var(--utama-teks);
   color-scheme: dark;
 }
 
@@ -170,7 +182,9 @@ body.panel .kerangka { max-width: none; }
 .baris-aksi { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 
 .lencana { display: inline-flex; align-items: center; gap: 4px; padding: 3px 10px; border-radius: 99px; font-size: 12px; font-weight: 800; background: var(--utama-latar); color: var(--utama-teks); white-space: nowrap; }
+.lencana svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }
 .lencana.aksen { background: var(--aksen-latar); color: var(--aksen-teks); }
+.lencana.sebagian { background: var(--peringatan-latar); color: var(--peringatan-teks); }
 .lencana.bahaya { background: var(--bahaya-latar); color: var(--bahaya); }
 .lencana.netral { background: var(--permukaan-2); color: var(--redup); border: 1px solid var(--garis); }
 
@@ -252,7 +266,38 @@ th { font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: v
 tr:last-child td { border-bottom: 0; }
 td.angka, th.angka { text-align: right; font-variant-numeric: tabular-nums; }
 .sel-lunas { color: var(--utama-teks); font-weight: 800; text-align: center; }
+.sel-sebagian { color: var(--peringatan-teks); font-weight: 800; text-align: center; }
 .sel-belum { color: var(--bahaya); text-align: center; }
+/* T7.3: baris total laporan (Rekap/Report) + daftar bertumpuk per bulan
+   untuk Bayar dinamis. Pratinjau alokasi sengaja BUKAN tabel lebar:
+   temuan KRITIK-DESAIN-V7 wajib tidak geser samping di 320px, jadi tiap
+   bulan jadi satu baris bertumpuk dengan Status+Sisa dalam satu sel. */
+tfoot th, tfoot td, tr.total td { background: var(--permukaan-2); color: var(--teks); font-weight: 800; border-top: 2px solid var(--utama-garis); }
+.baris-tagihan { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 12px; padding: 10px 0; border-top: 1px solid var(--garis); }
+.baris-tagihan:first-child { border-top: 0; }
+.baris-tagihan .bt-bulan { font-weight: 800; min-width: 0; overflow-wrap: anywhere; }
+.baris-tagihan .bt-angka { text-align: right; font-variant-numeric: tabular-nums; font-weight: 700; white-space: nowrap; }
+.baris-tagihan .bt-rinci { grid-column: 1 / -1; color: var(--redup); font-size: 13px; display: flex; flex-wrap: wrap; gap: 4px 14px; }
+.baris-tagihan .bt-rinci b { color: var(--teks); font-variant-numeric: tabular-nums; }
+.pratinjau-alokasi { border: 1.5px solid var(--utama-garis); background: var(--utama-latar); border-radius: var(--r-kecil); padding: 14px 16px; margin-top: 14px; }
+.pratinjau-alokasi h3 { font-size: 15px; margin-bottom: 6px; overflow-wrap: anywhere; }
+.pratinjau-alokasi p { margin: 0 0 8px; font-size: 14px; }
+.pratinjau-alokasi .baris-tagihan { border-top-color: var(--utama-garis); }
+/* Baris daftar iuran memuat avatar + nama + lencana status + tombol WA +
+   tombol Lunas: di layar sempit tombol turun ke baris berikut, bukan
+   memaksa geser samping. */
+#isiIuran .daftar > li { flex-wrap: wrap; }
+#isiIuran .daftar .utama-baris { min-width: 160px; }
+.riwayat-bayar { list-style: none; margin: 0; padding: 0; }
+.riwayat-bayar > li { padding: 10px 0; border-top: 1px solid var(--garis); }
+.riwayat-bayar > li:first-child { border-top: 0; }
+/* T7.4 Tarikan Lain: baris daftar tarikan memuat avatar + nama + lencana
+   status + tombol Detail/Tutup; di layar sempit tombol turun ke baris
+   berikut, bukan memaksa geser samping. Banner tarikan ditutup memakai
+   permukaan-2 + garis (token yang sudah ada, tanpa warna baru). */
+#isiTarikan .daftar > li { flex-wrap: wrap; }
+#isiTarikan .daftar .utama-baris { min-width: 160px; }
+.pesan-tutup { margin: 10px 0 0; padding: 10px 12px; border-radius: var(--r-kecil); background: var(--permukaan-2); border: 1px solid var(--garis); color: var(--teks); font-weight: 700; font-size: 14px; }
 .masuk { color: var(--utama-teks); } .keluar { color: var(--bahaya); }
 
 /* Iuran */
@@ -749,6 +794,19 @@ body.panel .kartu.stat.p-ungu .label i { background: color-mix(in srgb, #8f7ff0 
 [data-kas-saring][aria-pressed="true"] { background: var(--utama-latar); color: var(--utama-teks); border-color: var(--utama-garis); }
 #daftarKas .tabel-wadah { border-color: var(--utama-garis); }
 #daftarKas .tabel-wadah th { background: var(--utama-latar); color: var(--utama-teks); }
+/* T7.5 (RT-8): Laporan Kas Utama — tabel sama bahasanya dengan daftar
+   kas; baris saldo awal = baris ringkasan (latar permukaan-2 + tebal,
+   SISTEM-DESAIN-V7 4B/4D). Cetak memakai pola #cetak yang sudah ada. */
+#isiLaporan .tabel-wadah { border-color: var(--utama-garis); }
+#isiLaporan .tabel-wadah th { background: var(--utama-latar); color: var(--utama-teks); }
+.tabel-wadah tr.baris-ringkasan td { background: var(--permukaan-2); font-weight: 700; }
+.laporan-cetak { width: 210mm; padding: 14mm 16mm; background: #fff; color: #000; font-family: "Nunito", system-ui, sans-serif; font-size: 11pt; }
+.laporan-cetak h1 { font-size: 16pt; margin: 0 0 4px; }
+.laporan-cetak p { margin: 0 0 12px; }
+.laporan-cetak table { width: 100%; border-collapse: collapse; margin-bottom: 14px; }
+.laporan-cetak th, .laporan-cetak td { border: 1px solid #999; padding: 4px 8px; text-align: left; }
+.laporan-cetak th.angka, .laporan-cetak td.angka { text-align: right; font-variant-numeric: tabular-nums; }
+.laporan-cetak .ringkasan-cetak { width: auto; min-width: 70mm; margin-left: auto; }
 /* T8: Surat pengantar A4 — pola "dokumen": form #fSurat bertepi atas ganda
    (double, beda dari tepi atas solid kartu KK T4), nomor otomatis
    berikutnya diberi latar bertinta supaya terbaca, bingkai pratinjau surat
