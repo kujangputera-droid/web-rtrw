@@ -576,12 +576,19 @@
     wadah.querySelector('input').addEventListener('input', function () {
       var q = this.value.trim().toLowerCase(), nilai = sel.value;
       var semua = sel._opsiPenuh || [];
-      var cocok = !q ? semua : semua.filter(function (o) { return o.t.toLowerCase().indexOf(q) >= 0; });
+      var cocok = !q ? semua.slice() : semua.filter(function (o) { return o.t.toLowerCase().indexOf(q) >= 0; });
       if (!cocok.length) { sel.innerHTML = '<option value="" disabled>' + (labelCari ? 'Tidak ada yang cocok' : 'Tidak ada wilayah yang cocok') + '</option>'; return; }
-      /* Pilihan yang sedang terpilih jangan hilang diam-diam bila tersaring:
-         sisipkan lagi di atas hasil saringan (dari _opsiPenuh, selected). */
-      var terpilih = nilai ? semua.filter(function (o) { return o.v === nilai; })[0] : null;
-      if (terpilih && !cocok.some(function (o) { return o.v === nilai; })) cocok.unshift({ v: terpilih.v, t: terpilih.t, sel: true, dis: terpilih.dis });
+      /* Hasil cocok selalu paling atas, diurutkan dari yang paling mirip:
+         label yang awalannya sama dengan kata cari dulu, baru yang sekadar
+         mengandung kata cari. Pilihan lama TIDAK disisipkan lagi di atas
+         hasil saringan (perbaikan TEMUAN-PENCARIAN-V6 bagian G: cari
+         "rw 12" harus menampilkan RW 12 di urutan pertama, bukan RT 07
+         yang sedang terpilih). */
+      if (q) cocok.sort(function (a, b) {
+        var pa = a.t.toLowerCase().indexOf(q) === 0 ? 0 : 1;
+        var pb = b.t.toLowerCase().indexOf(q) === 0 ? 0 : 1;
+        return pa - pb;
+      });
       sel.innerHTML = cocok.map(function (o) {
         return '<option value="' + e(o.v) + '"' + (o.sel ? ' selected' : '') + (o.dis ? ' disabled' : '') + '>' + e(o.t) + '</option>';
       }).join('');
