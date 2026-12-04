@@ -4244,9 +4244,9 @@
       'Bendahara baca peringatan itu dulu. Impor hanya jalan sesudah bendahara setuju.'
     ] },
     { j: 'Hal Yang Perlu Bendahara Tahu', isi: [
-      'Data uang sekarang masih tersimpan per perangkat. Data di dua HP belum otomatis sama.',
+      'Data uang sekarang tersimpan di server. Data yang bendahara isi di satu HP tampil juga di HP pengurus lain di wilayah yang sama.',
       'Hutang lama di web hanya total dan keterangan. Rincian hutang per bulan tetap ada di buku manual bendahara.',
-      'Mode demo selalu mulai dari data contoh. Mode asli menyimpan data di perangkat bendahara.'
+      'Mode demo selalu mulai dari data contoh. Mode asli menyimpan data di server.'
     ] }
   ];
   HAL.petunjuk = function () {
@@ -4422,7 +4422,7 @@
       : '<option value="' + e(s.wilayah_id) + '">' + e(labelWilayahSesi()) + '</option>';
     return '<div class="kartu pilih-wilayah"><label for="pilihWilayah" style="margin:0"><b>Wilayah yang dikelola</b></label>' +
       '<select id="pilihWilayah">' + opsi + '</select>' +
-      '<small style="color:var(--redup);flex-basis:100%">Pindah wilayah tanpa keluar masuk (khusus Superadmin). Data warga, iuran, dan kas di panel ini masih tersimpan per perangkat sampai Fase 2, bukan per wilayah — yang ikut pindah wilayah adalah data admin (pengurus, wilayah, log).</small></div>';
+      '<small style="color:var(--redup);flex-basis:100%">Pindah wilayah tanpa keluar masuk (khusus Superadmin). Data warga, iuran, dan kas di panel ini tersimpan di server per wilayah. Pindah wilayah berarti pindah ke data wilayah itu.</small></div>';
   }
   function pasangPilihWilayah() {
     var sel = $('#pilihWilayah'); if (!sel) return;
