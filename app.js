@@ -1569,7 +1569,7 @@
     /* PRD-v10 bab 24D: kepala halaman perkenalan umum ("Web RT/RW"),
        tanpa nama wilayah tertentu; halaman lain tetap nama wilayah/tema. */
     var merekNama = $('.merek [data-tema-nama]');
-    if (merekNama) merekNama.textContent = r.hal === 'perkenalan' ? 'Web RT/RW' : namaUsaha();
+    if (merekNama) merekNama.textContent = ['perkenalan', 'daftar-wilayah', 'masuk', 'disclaimer', 'lupa-pin'].indexOf(r.hal) >= 0 ? 'Web RT/RW' : namaUsaha();
     var bp = $('#btnPanel');
     bp.innerHTML = panel ? ik('keluar') + '<span>Keluar</span>' : ik('kunci') + '<span>Pengurus</span>';
     bp.setAttribute('aria-label', panel ? 'Keluar dari panel pengurus' : 'Masuk panel pengurus');
@@ -1588,7 +1588,7 @@
     var judul = namaUsaha();
     if (panel) judul = (cariMenu(r.hal) || { label: r.hal }).label + ' · ' + judul;
     else if (r.hal === 'usaha') judul = 'Usaha Warga · ' + judul;
-    else if (TITEL_PUBLIK[r.hal]) judul = TITEL_PUBLIK[r.hal] + ' · ' + judul;
+    else if (TITEL_PUBLIK[r.hal]) judul = TITEL_PUBLIK[r.hal] + ' · ' + (['perkenalan', 'daftar-wilayah', 'masuk', 'disclaimer', 'lupa-pin'].indexOf(r.hal) >= 0 ? 'Web RT/RW' : judul);
     document.title = judul;
   }
   function gambarNav(aktif) {
