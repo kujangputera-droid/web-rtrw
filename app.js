@@ -3510,7 +3510,7 @@
     return '<section class="pahlawan">' +
       '<div class="pahlawan-teks"><small>Web untuk RT dan RW</small>' +
       '<h1>Satu web untuk <em>RT dan RW</em> Anda.</h1>' +
-      '<p>Pengurus RT dan RW mencatat data warga dan uang warga di web ini. Warga melihat pengumuman dan agenda wilayahnya dari halaman publik wilayahnya.</p>' +
+      '<p>Semua kabar wilayah ada di satu tempat. Pengurus menyampaikan pengumuman, agenda, dan informasi penting, warga membacanya kapan saja langsung dari HP.</p>' +
       '<div class="baris-aksi"><a class="btn" href="#/daftar-wilayah">' + ik('tambah') + 'Daftarkan wilayah RT/RW</a><a class="btn btn-garis" href="#/masuk">' + ik('kunci') + 'Masuk pengurus</a></div></div>' +
       '<div class="pahlawan-gambar">' + ilustrasiKampung() + '</div></section>' +
       '<section class="langkah-wadah" aria-labelledby="judulFitur"><div class="judul-baris"><h2 id="judulFitur">Fitur web</h2><span class="judul-sub">' + fitur.length + ' hal yang bisa dikerjakan pengurus dan warga</span></div>' +
