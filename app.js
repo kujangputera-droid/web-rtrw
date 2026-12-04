@@ -5653,7 +5653,7 @@
   });
   $('#btnPanel').addEventListener('click', function () {
     if (document.body.classList.contains('panel')) { keluarSesi(); location.hash = '#/'; toast('Anda keluar dari panel'); }
-    else if (sesi()) location.hash = '#/panel/ringkas'; else pergi('#/masuk');
+    else if (DEMO || sesi()) location.hash = '#/panel/ringkas'; else pergi('#/masuk');
   });
   window.addEventListener('hashchange', function () { if (modalEl.open) tutupModal(); render(); });
   $('.bawah-publik a[href="#/"]').addEventListener('click', function (ev) { if (location.hash === '#/' || !location.hash) { ev.preventDefault(); window.scrollTo({ top: 0, behavior: 'smooth' }); } else if (location.hash === '#pengumuman' || location.hash === '#agenda' || location.hash === '#kontak') { window.addEventListener('hashchange', function s() { window.removeEventListener('hashchange', s); window.scrollTo({ top: 0, behavior: 'smooth' }); }); } });
