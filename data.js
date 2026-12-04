@@ -13,6 +13,12 @@ window.GAMBAR = {
   ]
 };
 
+/* URL_WEB_UMKM — alamat web UMKM tempat pemilik usaha membuat web
+   usahanya sendiri (PRD-v11 bab 25G). Tombol "Buat Web Usaha" di
+   halaman publik list usaha membuka alamat ini. Ganti di sini saja
+   bila alamat web UMKM berubah. */
+window.URL_WEB_UMKM = 'https://web-umkm-1o1.pages.dev/';
+
 /* Data contoh RT 07 / RW 13 Kelurahan Pagelaran.
    Semua nama, NIK, No. KK, dan nomor HP di sini FIKTIF. Dibuat relatif ke bulan berjalan
    supaya iuran & kas selalu terlihat "hidup" saat dicoba. */
@@ -136,6 +142,16 @@ window.buatDataContoh = function () {
        menurunkan pembayaran dari iuran+kas lama di atas (sekali jalan,
        ditandai versiKeuangan=8), sama seperti data pengguna v6.1/v7. */
     kk: kk, iuran: iuran, kas: kas, info: info,
+    /* Struktur usaha v11 (PRD-v11 bab 25): usaha.link = link web usaha
+       (boleh kosong; tombol Lihat Menu & Harga tampil bila terisi).
+       pendaftaranUsaha = baris pendaftaran dari halaman publik
+       {id, jenisPendaftaran:'usaha_baru'|'tambah_link', usahaId?,
+       nama, pemilik, waPendaftar, wa, jenis, alamat, jam, ket, link,
+       status:'menunggu_kode'|'menunggu_persetujuan'|'disetujui'|
+       'ditolak', kode, dibuat}. waPendaftar hanya untuk verifikasi
+       kode, tidak tampil di publik. Di data contoh kosong: alur
+       pendaftaran diuji lewat formulir publik, bukan data contoh. */
+    pendaftaranUsaha: [],
     pembayaran: [], tarikan: [],
     riwayatNominal: [{ berlaku: bk(-5), nominal: nominal }],
     kategoriTambahan: [], logMigrasi: [],

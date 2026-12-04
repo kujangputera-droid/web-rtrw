@@ -2187,6 +2187,12 @@ drop policy if exists "daftar pengurus menunggu" on public.pengurus;
 -- menyimpan 3 param baru (baris wilayah aktif tidak diubah sebelum
 -- klaim disetujui Superadmin; Ketua mengisinya sesudah aktif lewat
 -- ubah_wilayah).
+-- v10 (PRD-v10.md bab 23A, perintah Masdan 2 Des 2026 14:45 WIB):
+-- formula slug diganti dimulai dari kota — RW
+-- kota-kecamatan-kelurahan-rwNN, RT kota-kecamatan-kelurahan-rwNN-rtNN
+-- (segmen kota/kecamatan/rw kosong dilewati). Berkas migrasi live:
+-- migrasi-v10-slug.sql (belum diterapkan, gerbang terpisah). Baris
+-- lama tidak diubah; slug lama tetap berlaku (grandfather).
 drop function if exists public.daftar_wilayah_pengurus(text, text, text, text, text, text, text, text, text, text);
 drop function if exists public.daftar_wilayah_pengurus(text, text, text, text, text, text, text, text, text, text, text);
 drop function if exists public.daftar_wilayah_pengurus(text, text, text, text, text, text, text, text, text, text, text, text, text, text);
@@ -2198,6 +2204,7 @@ declare
   v_id text;
   v_rw_nomor text;
   v_rw_nomor_diminta text;
+  v_kota_kunci text := public._kunci_teks(p_kota);
   v_kel_kunci text := public._kunci_teks(p_kelurahan);
   v_kec_kunci text := public._kunci_teks(p_kecamatan);
   v_nomor_norm text := public._nomor_norm(p_nomor);
@@ -2237,8 +2244,10 @@ begin
       raise exception 'RW tidak punya nomor RW induk';
     end if;
     v_rw_nomor_diminta := null;
-    v_slug := 'rw' || v_nomor_norm || '-' || v_kel_kunci
-              || case when v_kec_kunci <> '' then '-' || v_kec_kunci else '' end;
+    -- v10 (bab 23A): kota-kecamatan-kelurahan-rwNN, segmen kosong dilewati.
+    v_slug := case when v_kota_kunci <> '' then v_kota_kunci || '-' else '' end
+              || case when v_kec_kunci <> '' then v_kec_kunci || '-' else '' end
+              || v_kel_kunci || '-rw' || v_nomor_norm;
   else
     if v_rw_induk is not null then
       select w.nomor into v_rw_nomor from public.wilayah w
@@ -2252,10 +2261,13 @@ begin
     else
       v_rw_nomor_diminta := null;
     end if;
-    v_slug := 'rt' || v_nomor_norm
+    -- v10 (bab 23A): kota-kecamatan-kelurahan-rwNN-rtNN, segmen kosong
+    -- dilewati (tanpa RW induk -> tanpa segmen rwNN).
+    v_slug := case when v_kota_kunci <> '' then v_kota_kunci || '-' else '' end
+              || case when v_kec_kunci <> '' then v_kec_kunci || '-' else '' end
+              || v_kel_kunci
               || case when v_rw_nomor_diminta is not null then '-rw' || v_rw_nomor_diminta else '' end
-              || '-' || v_kel_kunci
-              || case when v_kec_kunci <> '' then '-' || v_kec_kunci else '' end;
+              || '-rt' || v_nomor_norm;
   end if;
   v_id := v_slug;
   -- Bentrok slug/id: jalur klaim (UI 3 langkah 9) atau tolak duplikat.

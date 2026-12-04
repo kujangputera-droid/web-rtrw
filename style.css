@@ -899,3 +899,18 @@ section.kartu:has(#cadangan) .baris-aksi:last-child { border-top: 1px solid var(
   .kw-kepala { flex-wrap: wrap; }
   .kw-judul { flex: 1 1 140px; }
 }
+
+/* Petunjuk Penggunaan (v9): daftar topik buka-tutup (details) di panel.
+   Warna dari token yang sudah ada; kartu tidak melayang saat hover
+   supaya daftar bacaan tidak bergeser. */
+.kartu.petunjuk-topik { padding: 0; overflow: hidden; }
+.kartu.petunjuk-topik:hover { transform: none; box-shadow: var(--bayang); }
+.petunjuk-topik summary { cursor: pointer; padding: 16px 20px; font-weight: 800; font-size: var(--fs-16); list-style: none; display: flex; align-items: center; gap: 10px; }
+.petunjuk-topik summary::-webkit-details-marker { display: none; }
+.petunjuk-topik summary::after { content: ""; margin-left: auto; flex: none; width: 9px; height: 9px; border-right: 2px solid var(--redup); border-bottom: 2px solid var(--redup); transform: rotate(45deg); transition: transform var(--cepat) var(--lentur); }
+.petunjuk-topik[open] summary::after { transform: rotate(225deg); }
+.petunjuk-topik summary:focus-visible { outline: 2px solid var(--utama); outline-offset: -2px; }
+.petunjuk-isi { padding: 0 20px 18px; }
+.petunjuk-isi ol { margin: 0; padding-left: 22px; display: grid; gap: 10px; }
+.petunjuk-isi li { line-height: 1.55; }
+@media (prefers-reduced-motion: reduce) { .petunjuk-topik summary::after { transition: none; } }

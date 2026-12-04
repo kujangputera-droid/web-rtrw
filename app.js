@@ -59,7 +59,8 @@
     cetak: '<path d="M6 9V3h12v6M6 18H4v-7h16v7h-2"/><rect x="6" y="14" width="12" height="7"/>', bagikan: '<circle cx="18" cy="5" r="2.5"/><circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="19" r="2.5"/><path d="m8.2 10.8 7.6-4.4M8.2 13.2l7.6 4.4"/>',
     keluar: '<path d="M15 4h4v16h-4M10 8l-4 4 4 4M6 12h10"/>', kunci: '<rect x="4.5" y="10.5" width="15" height="10" rx="2"/><path d="M8 10.5V7a4 4 0 0 1 8 0v3.5"/>',
     sunting: '<path d="M4 20h4L19 9l-4-4L4 16z"/><path d="m13.5 6.5 4 4"/>', pin: '<path d="M9 3h6l-1 6 4 4H6l4-4z"/><path d="M12 13v8"/>', jiwa: '<circle cx="12" cy="7" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>',
-    dompet: '<path d="M3 7.5A2.5 2.5 0 0 1 5.5 5H19v4"/><rect x="3" y="7" width="18" height="13" rx="2"/><circle cx="16.5" cy="13.5" r="1.3"/>'
+    dompet: '<path d="M3 7.5A2.5 2.5 0 0 1 5.5 5H19v4"/><rect x="3" y="7" width="18" height="13" rx="2"/><circle cx="16.5" cy="13.5" r="1.3"/>',
+    buku: '<path d="M2 4h6a4 4 0 0 1 4 4v12a3 3 0 0 0-3-3H2z"/><path d="M22 4h-6a4 4 0 0 0-4 4v12a3 3 0 0 1 3-3h7z"/>'
   };
   function ik(n) { return '<svg viewBox="0 0 24 24" aria-hidden="true">' + (IKON[n] || '') + '</svg>'; }
 
@@ -68,7 +69,13 @@
   function muat() {
     var mentah = null;
     try { mentah = JSON.parse(localStorage.getItem(KUNCI) || 'null'); } catch (x) { mentah = null; }
-    if (DEMO || !mentah || !mentah.pengaturan) mentah = window.buatDataContoh();
+    /* PRD-v10 bab 24A: mode demo selalu data contoh; Web Asli tanpa data
+       tersimpan mulai dari data kosong lewat migrasi({}) (bawaan migrasi:
+       pengurus/kk/kas/info/surat/usaha kosong, telpPenting nasional,
+       pengaturan bawaan). Data lama yang sudah tersimpan (punya
+       pengaturan) tidak berubah jalurnya — tidak tertimpa. */
+    if (DEMO) mentah = window.buatDataContoh();
+    else if (!mentah || !mentah.pengaturan) mentah = {};
     return migrasi(mentah);
   }
   // Migrasi: tambahkan bidang baru di sini supaya data lama pengguna tidak rusak.
@@ -76,6 +83,13 @@
     d.versi = d.versi || 1;
     d.pengurus = d.pengurus || []; d.kk = d.kk || []; d.iuran = d.iuran || {}; d.kas = d.kas || []; d.info = d.info || []; d.surat = d.surat || [];
     d.usaha = d.usaha || [];
+    /* v11 (PRD-v11 bab 25I): link usaha + pendaftaran usaha publik.
+       Usaha lama tanpa field link diberi bawaan kosong; pendaftaran
+       usaha lama yang belum ada diberi daftar kosong. Link yang sudah
+       ada dibersihkan juga (linkBersih): skema berbahaya seperti
+       javascript: dinetralkan, link http/https sah tidak berubah. */
+    d.usaha.forEach(function (u) { u.link = linkBersih(u.link); });
+    d.pendaftaranUsaha = d.pendaftaranUsaha || [];
     d.telpPenting = d.telpPenting || [
       { id: 'tp1', nama: 'Layanan Darurat Terpadu', nomor: '112', ket: 'Bebas pulsa; operator meneruskan ke polisi / medis / pemadam. Langkah pertama bila panik. Catatan: ketersediaan 112 bisa berbeda antar daerah.', jenis: 'nasional' },
       { id: 'tp2', nama: 'Polisi', nomor: '110', ket: 'Lapor tindak kriminal, kecelakaan lalu lintas, gangguan keamanan.', jenis: 'nasional' },
@@ -748,6 +762,11 @@
     { id: 'kelola-wilayah', label: 'Kelola Wilayah', labelPendek: 'Wilayah', ikon: 'rumah', peran: ['superadmin'] },
     { id: 'daftar-periksa', label: 'Daftar Periksa', labelPendek: 'Periksa', ikon: 'cari', peran: ['superadmin'] },
     { id: 'log', label: 'Log Histori', labelPendek: 'Log', ikon: 'jam', peran: ['superadmin', 'admin_rt'] },
+    /* v9 (PRD 21): Petunjuk Penggunaan — catatan cara pakai bendahara
+       tinggal di panel. Tanpa buku RT/RW supaya tampil untuk sesi RT
+       maupun RW; semua peran panel yang sudah login boleh buka.
+       Halaman publik tidak punya menu/tautan ke sini. */
+    { id: 'petunjuk', label: 'Petunjuk', ikon: 'buku', peran: ['superadmin', 'admin_rt', 'admin_rw', 'pengurus'] },
     { id: 'akun', label: 'Akun saya', ikon: 'jiwa', peran: ['superadmin', 'admin_rw', 'admin_rt', 'pengurus'] }
   ];
   function cariMenu(id) { return MENU.filter(function (m) { return m.id === id; })[0]; }
@@ -965,6 +984,49 @@
     var w = wilayahPublikSinkron();
     var induk = w && w.rw_induk_id ? cariWilayah(w.rw_induk_id) : null;
     return petaKartuAwal(w, induk, cadanganKartuLokal());
+  }
+  /* Kartu wilayah satu kesatuan (PRD-v10 bab 23B): di halaman utama
+     publik tiap wilayah tampil kartu RW induk + kartu semua RT aktif
+     dalam satu kesatuan yang sama (rw_induk_id sama; halaman RW =
+     RW itu sendiri + RT di bawahnya). Data dari daftarWilayah yang
+     hanya memuat wilayah aktif. Klik kartu RT membuka halaman publik
+     RT itu lewat ?slug= (pola slugPublikDariUrl); kartu RW membuka
+     halaman RW kesatuan #/rw/<slug>. RT yatim (belum punya RW induk)
+     tampil kartunya sendiri saja. Bila daftar wilayah belum termuat,
+     bagian ini kosong dan halaman publik tetap tampil seperti biasa. */
+  function htmlKartuKesatuan() {
+    var w = wilayahPublikSinkron();
+    if (!w || !daftarWilayah) return '';
+    var rwId = w.jenis === 'rw' ? w.id : (w.rw_induk_id || null);
+    var rw = rwId ? cariWilayah(rwId) : null;
+    var rtList = rw
+      ? daftarWilayah.filter(function (x) { return x.jenis === 'rt' && x.rw_induk_id === rw.id; })
+        .sort(function (a, b) { return (parseInt(a.nomor, 10) || 0) - (parseInt(b.nomor, 10) || 0); })
+      : [w];
+    var daftar = (rw ? [rw] : []).concat(rtList);
+    if (!daftar.length) return '';
+    var kartuWil = function (x) {
+      var slug = x.slug || x.id;
+      var nama = teksKartu(x.nama_lingkungan) || ((x.jenis === 'rw' ? 'RW ' : 'RT ') + x.nomor + (x.kelurahan ? ' \u2014 Kel. ' + x.kelurahan : ''));
+      var lokasi = [x.kecamatan ? 'Kec. ' + x.kecamatan : '', x.kota || ''].filter(Boolean).join(', ');
+      var tautan = x.jenis === 'rw' ? '#/rw/' + slug : '#/?slug=' + slug;
+      var ini = x.id === w.id;
+      return '<article class="kartu info-kartu"><div style="flex:1;min-width:0">' +
+        '<div class="baris-aksi" style="margin-bottom:4px"><span class="lencana">' + (x.jenis === 'rw' ? 'RW' : 'RT') + '</span>' +
+        (ini ? '<span class="lencana aksen">Wilayah ini</span>' : '') + '</div>' +
+        '<h3>' + e(nama) + '</h3>' +
+        '<p>Ketua: ' + e(x.ketua_nama || 'Belum diisi') + '</p>' +
+        (lokasi ? '<p style="color:var(--redup);font-size:13px">' + e(lokasi) + '</p>' : '') +
+        '<p style="color:var(--redup);font-size:13px">Alamat web: ' + e(slug) + '</p>' +
+        '<div class="baris-aksi" style="margin-top:12px"><a class="btn btn-garis btn-kecil" href="' + e(tautan) + '"' + (ini ? ' aria-current="page"' : '') + '>' + (x.jenis === 'rw' ? 'Buka halaman RW' : 'Buka halaman RT') + '</a></div>' +
+        '</div></article>';
+    };
+    return '<section aria-labelledby="judulKesatuan"><div class="judul-baris"><h2 id="judulKesatuan">Wilayah satu kesatuan</h2><span class="judul-sub">' + daftar.length + ' wilayah dalam satu kesatuan yang sama</span></div>' +
+      '<div class="grid grid-2 stagger" style="align-items:start">' + daftar.map(kartuWil).join('') + '</div></section>';
+  }
+  function gambarKartuKesatuan() {
+    var el = document.getElementById('kartuKesatuan');
+    if (el) { el.innerHTML = htmlKartuKesatuan(); stagger(el); }
   }
   /* Kompres gambar di browser: kecilkan maks lebar 1600px (rasio dijaga)
      lewat canvas, hasil JPEG 0.8. Mengembalikan Promise
@@ -1288,7 +1350,13 @@
        publik (bukan id internal); diterjemahkan ke id di halaman RW
        lewat RPC wilayah_dari_slug dengan fallback id lama. */
     if (bag[0] === 'rw') { var slugRw = bag[1] || ''; try { slugRw = decodeURIComponent(slugRw); } catch (x) {} return { hal: 'rw-publik', arg: slugRw }; }
-    if (bag[0] === 'masuk' || bag[0] === 'daftar-wilayah' || bag[0] === 'disclaimer' || bag[0] === 'lupa-pin') return { hal: bag[0] };
+    if (bag[0] === 'masuk' || bag[0] === 'daftar-wilayah' || bag[0] === 'disclaimer' || bag[0] === 'lupa-pin' || bag[0] === 'daftar-usaha' || bag[0] === 'tambah-link-usaha') return { hal: bag[0] };
+    /* Halaman perkenalan (PRD v10 bab 22): alamat utama tanpa slug
+       (hash kosong / #/) membuka perkenalan; slug wilayah di URL tetap
+       membuka halaman publik wilayah; mode demo tetap halaman publik
+       contoh. #/perkenalan membuka halaman yang sama secara langsung. */
+    if (bag[0] === 'perkenalan') return { hal: 'perkenalan' };
+    if (!bag[0] && !DEMO && !slugPublikDariUrl()) return { hal: 'perkenalan' };
     if (bag[0] !== 'panel') return { hal: 'publik' };
     var id = bag[1] || 'ringkas';
     if (!MENU.some(function (m) { return m.id === id; })) id = 'ringkas';
@@ -1329,6 +1397,10 @@
     }
     document.body.classList.toggle('panel', panel);
     $('#merekSub').textContent = panel ? 'Panel pengurus' : 'Layanan warga';
+    /* PRD-v10 bab 24D: kepala halaman perkenalan umum ("Web RT/RW"),
+       tanpa nama wilayah tertentu; halaman lain tetap nama wilayah/tema. */
+    var merekNama = $('.merek [data-tema-nama]');
+    if (merekNama) merekNama.textContent = r.hal === 'perkenalan' ? 'Web RT/RW' : namaUsaha();
     var bp = $('#btnPanel');
     bp.innerHTML = panel ? ik('keluar') + '<span>Keluar</span>' : ik('kunci') + '<span>Pengurus</span>';
     bp.setAttribute('aria-label', panel ? 'Keluar dari panel pengurus' : 'Masuk panel pengurus');
@@ -1477,13 +1549,14 @@
         return '<li class="langkah p-' + l.w + '"><span class="langkah-no">0' + (i + 1) + '</span><span class="langkah-ikon">' + ik(l.ik) + '</span><h3>' + l.j + '</h3><p>' + l.d + '</p>' +
           '<a class="langkah-cta" href="' + l.a + '"' + (l.luar ? ' target="_blank" rel="noopener"' : '') + '>' + l.t + ik('kanan') + '</a></li>';
       }).join('') + '</ol></section>' +
+      '<div id="kartuKesatuan">' + htmlKartuKesatuan() + '</div>' +
       bagianTelpPenting() +
       '<div class="publik-grid">' +
       '<section aria-labelledby="pengumuman"><div class="judul-baris"><h2 id="pengumuman">Papan pengumuman</h2><span class="judul-sub">' + peng.length + ' kabar</span></div><div class="tumpuk stagger">' + (peng.length ? peng.map(function (i) { return kartuInfo(i); }).join('') : kosong('Belum ada pengumuman.', 'info')) + '</div></section>' +
       '<div class="tumpuk"><section aria-labelledby="agenda"><div class="judul-baris"><h2 id="agenda">Agenda terdekat</h2></div><div class="tumpuk stagger">' + (ag.length ? ag.slice(0, 4).map(function (i) { return kartuInfo(i); }).join('') : kosong('Belum ada agenda.', 'kalender')) + '</div></section>' +
-      '<section class="kartu" aria-labelledby="kontak"><h2 id="kontak">Kontak pengurus</h2><ul class="daftar stagger">' + D.pengurus.map(function (p, i) {
+      '<section class="kartu" aria-labelledby="kontak"><h2 id="kontak">Kontak pengurus</h2>' + (D.pengurus.length ? '<ul class="daftar stagger">' + D.pengurus.map(function (p, i) {
         return '<li class="pengurus-kartu"><span class="avatar">' + e(inisial(p.nama)) + gbr(p.foto || (G.pengurus || [])[i], 'Foto ' + p.nama, 'avatar-foto') + '</span><div class="utama-baris"><b>' + e(p.nama) + '</b><small>' + e(p.jabatan) + '</small></div>' + (p.wa ? '<a class="btn btn-wa btn-kecil" target="_blank" rel="noopener" href="' + waLink(p.wa, 'Assalamualaikum ' + p.jabatan + ' ' + namaRT() + ', saya warga ingin bertanya…') + '" aria-label="Chat WhatsApp ' + e(p.nama) + '">' + ik('wa') + 'Chat</a>' : '') + '</li>';
-      }).join('') + '</ul><p style="color:var(--redup);font-size:13px;margin:12px 0 0">Sekretariat: ' + e(D.pengaturan.alamat) + '</p></section>' +
+      }).join('') + '</ul>' : kosong('Belum ada pengurus.', 'warga')) + (D.pengaturan.alamat ? '<p style="color:var(--redup);font-size:13px;margin:12px 0 0">Sekretariat: ' + e(D.pengaturan.alamat) + '</p>' : '') + '</section>' +
       '<section class="kartu warga-kita"><h2>Warga kita</h2><div class="grid" style="grid-template-columns:1fr 1fr"><div class="stat p-hijau"><div class="label">Kepala keluarga</div><div class="nilai" data-hitung="' + D.kk.length + '">0</div></div><div class="stat p-kuning"><div class="label">Jiwa</div><div class="nilai" data-hitung="' + jiwaTotal() + '">0</div></div></div></section>' +
       '</div></div>' + galeri();
   }
@@ -1517,6 +1590,12 @@
     var chip = [['semua', 'Semua']].concat(JENIS_USAHA.map(function (j) { return [j, j]; }));
     return '<a class="btn btn-garis" href="#/">' + ik('kiri') + 'Kembali ke beranda</a>' +
       kepalaHal('Direktori Usaha Warga', aktif.length + ' usaha warga di lingkungan ini') +
+      /* PRD-v11 bab 25C/25G: 3 tombol beda tugas di atas daftar —
+         Daftarkan Usaha (formulir publik), Buat Web Usaha (web UMKM,
+         URL_WEB_UMKM di data.js), Tambahkan Link Web (formulir link). */
+      '<div class="baris-aksi" style="margin:0 0 16px"><a class="btn" href="#/daftar-usaha">' + ik('tambah') + 'Daftarkan Usaha</a>' +
+      '<a class="btn btn-garis" href="' + e(window.URL_WEB_UMKM || 'https://web-umkm-1o1.pages.dev/') + '" target="_blank" rel="noopener">' + ik('dompet') + 'Buat Web Usaha</a>' +
+      '<a class="btn btn-garis" href="#/tambah-link-usaha">' + ik('bagikan') + 'Tambahkan Link Web</a></div>' +
       '<p style="color:var(--redup);font-size:14px;margin:0 0 16px">Data contoh — usaha asli akan diganti sesudah daftar asli dikirim.</p>' +
       '<div class="alat"><div class="cari">' + ik('cari') + '<label class="sr" for="cariUsaha">Cari usaha</label><input id="cariUsaha" type="search" placeholder="Cari nama usaha, pemilik…" value="' + e(saringUsaha.q) + '"></div></div>' +
       '<div class="chip-grup" role="group" aria-label="Saring jenis usaha" style="margin-bottom:16px">' + chip.map(function (c) { return '<button class="chip" data-filter-jenis="' + e(c[0]) + '" aria-pressed="' + (c[0] === saringUsaha.jenis) + '">' + e(c[1]) + '</button>'; }).join('') + '</div>' +
@@ -1533,12 +1612,18 @@
     stagger($('#daftarUsaha'));
   }
   function kartuUsahaPublik(u) {
+    /* PRD-v11 bab 25B: link terisi -> tombol besar Lihat Menu & Harga
+       (jenis Jasa: Lihat Layanan & Harga) + tombol kecil Chat WA di
+       sebelahnya. Tanpa link hanya Chat WA seperti sebelumnya. Chat
+       WA memakai nomor WA usaha (u.wa), bukan WA pendaftar. */
+    var tombolMenu = u.link ? '<a class="btn" target="_blank" rel="noopener" href="' + e(linkBersih(u.link)) + '" aria-label="' + (u.jenis === 'Jasa' ? 'Lihat layanan dan harga ' : 'Lihat menu dan harga ') + e(u.nama) + '">' + ik('buku') + (u.jenis === 'Jasa' ? 'Lihat Layanan & Harga' : 'Lihat Menu & Harga') + '</a>' : '';
+    var tombolWa = u.wa ? '<a class="btn btn-wa btn-kecil" target="_blank" rel="noopener" href="' + waLink(u.wa, 'Halo, saya mau tanya tentang ' + u.nama + '.') + '" aria-label="Chat WhatsApp ' + e(u.nama) + '">' + ik('wa') + 'Chat WA</a>' : '';
     return '<article class="kartu info-kartu" data-jenis="' + e(u.jenis) + '">' +
       '<div style="flex:1;min-width:0"><div class="baris-aksi" style="margin-bottom:4px"><span class="lencana ' + (u.jenis === 'Makanan & Minuman' ? 'aksen' : 'netral') + '">' + e(u.jenis) + '</span></div>' +
       '<h3>' + e(u.nama) + '</h3><p>Pemilik: ' + e(u.pemilik) + ' · ' + e(u.alamat) + '</p>' +
       (u.jam ? '<div class="info-meta"><span>' + ik('jam') + e(u.jam) + '</span></div>' : '') +
       (u.ket ? '<p>' + e(u.ket) + '</p>' : '') +
-      (u.wa ? '<div class="baris-aksi" style="margin-top:12px"><a class="btn btn-wa btn-kecil" target="_blank" rel="noopener" href="' + waLink(u.wa, 'Halo, saya mau tanya tentang ' + u.nama + '.') + '" aria-label="Chat WhatsApp ' + e(u.nama) + '">' + ik('wa') + 'Chat WA</a></div>' : '') + '</div></article>';
+      ((tombolMenu || tombolWa) ? '<div class="baris-aksi" style="margin-top:12px">' + tombolMenu + tombolWa + '</div>' : '') + '</div></article>';
   }
   function halUsahaPasca() {
     gambarUsaha();
@@ -2645,10 +2730,43 @@
   var saringUsahaPanel = { q: '' };
   HAL.usaha = function () {
     var daftar = D.usaha || [];
-    return kepalaHal('Usaha Warga', daftar.length + ' usaha terdaftar · hanya pengurus yang bisa menambah', '<a class="btn btn-garis" href="#/" target="_blank" rel="noopener">Lihat halaman publik</a><button class="btn" data-usaha-baru>' + ik('tambah') + 'Tambah usaha</button>') +
+    /* PRD-v11 bab 25D: 3 daftar pendaftaran warga di atas daftar
+       usaha aktif — Permintaan Kode, Persetujuan, Tambah Link. */
+    return kepalaHal('Usaha Warga', daftar.length + ' usaha terdaftar · pendaftaran dari warga diperiksa di sini', '<a class="btn btn-garis" href="#/" target="_blank" rel="noopener">Lihat halaman publik</a><button class="btn" data-usaha-baru>' + ik('tambah') + 'Tambah usaha</button>') +
+      '<section class="kartu" style="margin-bottom:16px"><h2>Permintaan Kode <span class="lencana netral" id="jmlPermintaanKode">0</span></h2><p style="color:var(--redup);margin:0 0 12px">Pendaftaran usaha baru yang menunggu kode dikirim pengurus. Klik Kirim Kode: WhatsApp terbuka ke pendaftar dengan kode sudah terisi, lalu ketuk kirim.</p><div id="daftarPermintaanKode"></div></section>' +
+      '<section class="kartu" style="margin-bottom:16px"><h2>Persetujuan <span class="lencana netral" id="jmlPersetujuanUsaha">0</span></h2><p style="color:var(--redup);margin:0 0 12px">Pendaftaran usaha baru yang kodenya sudah benar. Setujui untuk menampilkan usaha di daftar publik, atau Tolak.</p><div id="daftarPersetujuanUsaha"></div></section>' +
+      '<section class="kartu" style="margin-bottom:16px"><h2>Tambah Link <span class="lencana netral" id="jmlTambahLink">0</span></h2><p style="color:var(--redup);margin:0 0 12px">Permintaan menaruh link web usaha ke kartu usaha yang sudah tampil. Yang menunggu kode perlu dikirim kode dulu; yang kodenya sudah benar bisa disetujui atau ditolak.</p><div id="daftarTambahLink"></div></section>' +
       '<div class="alat"><div class="cari">' + ik('cari') + '<label class="sr" for="cariUsahaPanel">Cari usaha</label><input id="cariUsahaPanel" type="search" placeholder="Cari nama usaha, pemilik, jenis…" value="' + e(saringUsahaPanel.q) + '"></div></div>' +
       '<div id="daftarUsahaPanel"></div>';
   };
+  function kartuPendaftaranUsaha(p, mode) {
+    var teksKode = 'Halo, ini kode verifikasi untuk usaha "' + p.nama + '" di web RT/RW: ' + p.kode + '. Isi kode ini di bagian Sudah Terima Kode? pada halaman ' + (p.jenisPendaftaran === 'tambah_link' ? 'Tambahkan Link Web' : 'Daftarkan Usaha') + '.';
+    var aksi = '';
+    if (mode === 'kode') aksi = '<a class="btn btn-wa btn-kecil" target="_blank" rel="noopener" href="' + waLink(p.waPendaftar, teksKode) + '" data-kirim-kode-usaha="' + p.id + '">' + ik('wa') + 'Kirim Kode</a>';
+    else if (p.jenisPendaftaran === 'tambah_link') aksi = '<button class="btn btn-kecil" data-setujui-link="' + p.id + '">' + ik('cek') + 'Setujui</button><button class="btn btn-hapus btn-kecil" data-tolak-link="' + p.id + '">Tolak</button>';
+    else aksi = '<button class="btn btn-kecil" data-setujui-usaha="' + p.id + '">' + ik('cek') + 'Setujui</button><button class="btn btn-hapus btn-kecil" data-tolak-usaha="' + p.id + '">Tolak</button>';
+    return '<article class="kartu info-kartu" style="margin-bottom:12px"><div style="flex:1;min-width:0">' +
+      '<div class="baris-aksi" style="margin-bottom:4px"><span class="lencana ' + (p.jenis === 'Makanan & Minuman' ? 'aksen' : 'netral') + '">' + e(p.jenis) + '</span>' +
+      (p.jenisPendaftaran === 'tambah_link' ? '<span class="lencana sebagian">Tambah link</span>' : '') +
+      '<span class="lencana netral">' + (p.status === 'menunggu_kode' ? 'Menunggu kode' : 'Menunggu persetujuan') + '</span>' + keteranganKKUsaha(p) + '</div>' +
+      '<h3>' + e(p.nama) + '</h3><p>Pemilik: ' + e(p.pemilik) + ' · ' + e(p.alamat) + '</p>' +
+      '<div class="info-meta"><span>' + ik('wa') + 'WA pendaftar: ' + e(p.waPendaftar) + '</span><span>' + ik('telepon') + 'WA usaha: ' + e(p.wa) + '</span>' + (p.jam ? '<span>' + ik('jam') + e(p.jam) + '</span>' : '') + '</div>' +
+      (p.ket ? '<p>' + e(p.ket) + '</p>' : '') +
+      (p.link ? '<p style="overflow-wrap:anywhere">Link: ' + e(p.link) + '</p>' : '') +
+      (mode === 'kode' ? '<p>Kode verifikasi: <b class="mono">' + e(p.kode) + '</b></p>' : '') +
+      '<div class="baris-aksi" style="margin-top:12px">' + aksi + '</div></div></article>';
+  }
+  function gambarPendaftaranPanel() {
+    var semua = D.pendaftaranUsaha || [];
+    var isi = function (idWadah, idJml, daftar, kosongTeks) {
+      var w = $('#' + idWadah); if (!w) return;
+      var j = $('#' + idJml); if (j) j.textContent = daftar.length;
+      w.innerHTML = daftar.length ? daftar.map(function (p) { return kartuPendaftaranUsaha(p, p.status === 'menunggu_kode' ? 'kode' : 'setujui'); }).join('') : kosong(kosongTeks, 'dompet');
+    };
+    isi('daftarPermintaanKode', 'jmlPermintaanKode', semua.filter(function (p) { return p.jenisPendaftaran !== 'tambah_link' && p.status === 'menunggu_kode'; }), 'Tidak ada pendaftaran menunggu kode.');
+    isi('daftarPersetujuanUsaha', 'jmlPersetujuanUsaha', semua.filter(function (p) { return p.jenisPendaftaran !== 'tambah_link' && p.status === 'menunggu_persetujuan'; }), 'Tidak ada pendaftaran menunggu persetujuan.');
+    isi('daftarTambahLink', 'jmlTambahLink', semua.filter(function (p) { return p.jenisPendaftaran === 'tambah_link' && (p.status === 'menunggu_kode' || p.status === 'menunggu_persetujuan'); }), 'Tidak ada permintaan tambah link.');
+  }
   function gambarUsahaPanel() {
     var wadah = $('#daftarUsahaPanel'); if (!wadah) return;
     var hasil = saringDaftarUsahaPanel(D.usaha || [], saringUsahaPanel.q);
@@ -2667,12 +2785,28 @@
   }
   var usahaKlikTerpasang = false;
   HAL.usahaPasca = function () {
+    gambarPendaftaranPanel();
     gambarUsahaPanel();
     $('#cariUsahaPanel').addEventListener('input', function () { saringUsahaPanel.q = this.value; gambarUsahaPanel(); });
     $('[data-usaha-baru]').addEventListener('click', function () { formUsaha(); });
     if (!usahaKlikTerpasang) { $('#isi').addEventListener('click', usahaKlik); usahaKlikTerpasang = true; }
   };
   function usahaKlik(ev) {
+    /* PRD-v11 bab 25D: aksi 3 daftar pendaftaran. Kirim Kode adalah
+       tautan wa.me langsung (pola wa.me yang sudah ada); kliknya
+       dicatat di log. Setujui/Tolak lewat konfirmasi() + catatLog. */
+    var kk = ev.target.closest('[data-kirim-kode-usaha]');
+    if (kk) { var pk = (D.pendaftaranUsaha || []).filter(function (x) { return x.id === kk.dataset.kirimKodeUsaha; })[0]; if (pk) catatLog('kirim_kode_usaha', 'Kirim kode verifikasi usaha: ' + pk.nama + ' ke WA pendaftar'); return; }
+    var su = ev.target.closest('[data-setujui-usaha]'), tu = ev.target.closest('[data-tolak-usaha]'), sl = ev.target.closest('[data-setujui-link]'), tl = ev.target.closest('[data-tolak-link]');
+    var cariP = function (el, kunci) { return el ? (D.pendaftaranUsaha || []).filter(function (x) { return x.id === el.dataset[kunci]; })[0] : null; };
+    var ps = cariP(su, 'setujuiUsaha');
+    if (ps) { konfirmasi('Setujui usaha "' + ps.nama + '"?', 'Usaha ini akan tampil di daftar usaha publik.', 'Setujui', function () { D.usaha.push({ id: idBaru('us'), nama: ps.nama, pemilik: ps.pemilik, jenis: ps.jenis, wa: ps.wa, alamat: ps.alamat, jam: ps.jam || '', ket: ps.ket || '', link: ps.link || '', aktif: true, dibuat: hariIni() }); ps.status = 'disetujui'; simpan(); sinkronPublik('usaha'); catatLog('setujui_usaha', 'Setujui pendaftaran usaha: ' + ps.nama + ' (' + ps.pemilik + ')'); render(); toast('Usaha disetujui dan tampil di publik'); }, true); return; }
+    var pt = cariP(tu, 'tolakUsaha');
+    if (pt) { konfirmasi('Tolak pendaftaran "' + pt.nama + '"?', 'Usaha ini tidak akan tampil di daftar usaha publik.', 'Tolak', function () { pt.status = 'ditolak'; simpan(); catatLog('tolak_usaha', 'Tolak pendaftaran usaha: ' + pt.nama + ' (' + pt.pemilik + ')'); render(); toast('Pendaftaran usaha ditolak'); }); return; }
+    var pl = cariP(sl, 'setujuiLink');
+    if (pl) { konfirmasi('Setujui link untuk "' + pl.nama + '"?', 'Link ' + pl.link + ' akan tampil sebagai tombol menu di kartu usaha.', 'Setujui', function () { var ux = (D.usaha || []).filter(function (x) { return x.id === pl.usahaId; })[0]; if (!ux) { toast('Usaha tidak ditemukan lagi', 'bahaya'); return; } ux.link = pl.link; pl.status = 'disetujui'; simpan(); sinkronPublik('usaha'); catatLog('setujui_link_usaha', 'Setujui tambah link usaha: ' + pl.nama); render(); toast('Link usaha terpasang'); }, true); return; }
+    var pl2 = cariP(tl, 'tolakLink');
+    if (pl2) { konfirmasi('Tolak permintaan link "' + pl2.nama + '"?', 'Link ini tidak akan dipasang ke kartu usaha.', 'Tolak', function () { pl2.status = 'ditolak'; simpan(); catatLog('tolak_link_usaha', 'Tolak tambah link usaha: ' + pl2.nama); render(); toast('Permintaan link ditolak'); }); return; }
     var u = ev.target.closest('[data-ubah-usaha]'), h = ev.target.closest('[data-hapus-usaha]');
     if (u) { formUsaha((D.usaha || []).filter(function (x) { return x.id === u.dataset.ubahUsaha; })[0]); return; }
     if (h) {
@@ -2692,12 +2826,13 @@
       bid('uAlamat', 'Alamat (wajib)', '<input id="uAlamat" name="alamat" maxlength="90" value="' + e(u.alamat) + '">') +
       bid('uJam', 'Jam buka (opsional)', '<input id="uJam" name="jam" maxlength="20" value="' + e(u.jam) + '" placeholder="mis. 07:00–17:00">') +
       bid('uKet', 'Keterangan (opsional)', '<input id="uKet" name="ket" maxlength="120" value="' + e(u.ket) + '">') +
+      bid('uLink', 'Link usaha (opsional)', '<input id="uLink" name="link" inputmode="url" value="' + e(u.link) + '" placeholder="https://…">', 'Bila terisi, kartu usaha publik menampilkan tombol Lihat Menu & Harga ke alamat ini.') +
       '<label style="display:flex;gap:10px;align-items:center;font-weight:600"><input type="checkbox" name="aktif" style="width:20px;min-height:20px"' + (u.aktif ? ' checked' : '') + '> Usaha aktif (tampil di direktori)</label>' +
       '<div class="modal-kaki"><button type="button" class="btn btn-garis" data-tutup>Batal</button><button class="btn" type="submit">' + ik('cek') + 'Simpan</button></div></form>', function (m) {
       $('#fUsaha', m).addEventListener('submit', function (ev) {
         ev.preventDefault(); var f = ev.target;
         if (!f.nama.value.trim() || !f.pemilik.value.trim() || !waNomor(f.wa.value) || !f.alamat.value.trim()) { (!f.nama.value.trim() ? f.nama : !f.pemilik.value.trim() ? f.pemilik : !waNomor(f.wa.value) ? f.wa : f.alamat).focus(); toast('Nama, pemilik, WA, dan alamat wajib diisi', 'bahaya'); return; }
-        var data = { nama: f.nama.value.trim(), pemilik: f.pemilik.value.trim(), jenis: f.jenis.value, wa: waNomor(f.wa.value), alamat: f.alamat.value.trim(), jam: f.jam.value.trim(), ket: f.ket.value.trim(), aktif: f.aktif.checked };
+        var data = { nama: f.nama.value.trim(), pemilik: f.pemilik.value.trim(), jenis: f.jenis.value, wa: waNomor(f.wa.value), alamat: f.alamat.value.trim(), jam: f.jam.value.trim(), ket: f.ket.value.trim(), link: linkBersih(f.link.value), aktif: f.aktif.checked };
         if (baru) { data.id = idBaru('us'); data.dibuat = hariIni(); D.usaha.push(data); } else Object.assign(u, data);
         simpan(); sinkronPublik('usaha'); tutupModal(); render(); toast('Usaha tersimpan');
       });
@@ -3138,7 +3273,7 @@
   };
 
   /* ========== 6b. Auth publik & Akun saya (PIN/akun Supabase) ========== */
-  var TITEL_PUBLIK = { masuk: 'Masuk panel pengurus', 'daftar-wilayah': 'Daftarkan wilayah', disclaimer: 'Disclaimer', 'lupa-pin': 'Lupa PIN', 'rw-publik': 'Halaman RW' };
+  var TITEL_PUBLIK = { perkenalan: 'Perkenalan web RT/RW', masuk: 'Masuk panel pengurus', 'daftar-wilayah': 'Daftarkan wilayah', disclaimer: 'Disclaimer', 'lupa-pin': 'Lupa PIN', 'rw-publik': 'Halaman RW', 'daftar-usaha': 'Daftarkan usaha', 'tambah-link-usaha': 'Tambahkan link web' };
   var HALPUB = {};
   /* Pasca halaman publik (T6.1.4): hero digambar duluan dari cadangan
      lokal, lalu daftar wilayah dimuat dan hero ditambal dengan kolom
@@ -3147,7 +3282,7 @@
      Gagal jaringan = hero cadangan tetap tampil, tanpa error. */
   HALPUB.publikPasca = function () {
     if (DEMO) return;
-    var tambal = function () { if (document.getElementById('heroLabel')) gambarHeroPublik(kartuAwalSekarang()); };
+    var tambal = function () { if (document.getElementById('heroLabel')) gambarHeroPublik(kartuAwalSekarang()); gambarKartuKesatuan(); };
     if (daftarWilayah) { tambal(); return; }
     muatWilayah().then(function () {
       var slug = slugPublikDariUrl();
@@ -3167,6 +3302,170 @@
       tambal();
     }).catch(function () {});
   };
+  /* Halaman perkenalan (PRD v10 bab 22): pintu masuk alamat utama
+     untuk RT/RW yang belum terdaftar. Statis, tanpa data dinamis;
+     komponen sama dengan halaman publik (.pahlawan, .langkah, .kartu,
+     .daftar, .btn, ik()). Tombol Daftar membuka formulir
+     #/daftar-wilayah yang sudah ada; tombol Masuk membuka #/masuk
+     yang sudah ada. Wilayah baru mulai dari data kosong. */
+  HALPUB.perkenalan = function () {
+    var fitur = [
+      { w: 'hijau', ik: 'warga', j: 'Data warga', d: 'Pengurus mencatat KK dan anggota keluarga warga. Pengurus tidak perlu lagi mencari data warga di buku catatan.' },
+      { w: 'kuning', ik: 'iuran', j: 'Iuran', d: 'Pengurus mencatat bayar iuran tiap KK. Pengurus langsung tahu KK mana yang sudah lunas dan KK mana yang belum bayar.' },
+      { w: 'ungu', ik: 'kas', j: 'Kas', d: 'Pengurus mencatat uang masuk dan uang keluar RT atau RW. Saldo kas terlihat jelas setiap bulan.' },
+      { w: 'oranye', ik: 'info', j: 'Pengumuman dan agenda', d: 'Pengurus menulis kabar untuk warga. Warga membaca pengumuman dan agenda wilayahnya di halaman publik.' },
+      { w: 'hijau', ik: 'surat', j: 'Surat pengantar', d: 'Warga meminta surat pengantar lewat WhatsApp ke sekretaris. Sekretaris membuat suratnya dari panel pengurus.' },
+      { w: 'kuning', ik: 'dompet', j: 'Usaha warga', d: 'Pengurus menampilkan daftar usaha warga lingkungan. Warga membuka daftar usaha itu dari halaman publik.' },
+      { w: 'ungu', ik: 'telepon', j: 'Nomor telepon penting', d: 'Warga melihat nomor telepon penting di halaman publik. Warga mengetuk nomornya untuk langsung menelepon.' }
+    ];
+    var daftar = [
+      { j: 'Ketua klik tombol Daftar', d: 'Ketua RT atau Ketua RW membuka halaman ini. Ketua mengklik tombol Daftarkan wilayah RT/RW.' },
+      { j: 'Ketua isi formulir', d: 'Ketua mengisi nomor RT atau RW, kelurahan, kecamatan, nama Ketua, dan nomor WhatsApp Ketua.' },
+      { j: 'Alamat web wilayah terbentuk', d: 'Web membuat alamat wilayah (slug) dari isian Ketua. Alamat itu menjadi alamat halaman publik wilayah Ketua.' },
+      { j: 'Menunggu persetujuan', d: 'Pendaftaran Ketua menunggu persetujuan Superadmin. Superadmin memeriksa isian Ketua lebih dulu.' },
+      { j: 'Ketua terima PIN sementara', d: 'Sesudah disetujui, Ketua menerima PIN sementara. Ketua mengganti PIN itu saat pertama kali masuk panel.' }
+    ];
+    return '<section class="pahlawan">' +
+      '<div class="pahlawan-teks"><small>Web untuk RT dan RW</small>' +
+      '<h1>Satu web untuk <em>RT dan RW</em> Anda.</h1>' +
+      '<p>Pengurus RT dan RW mencatat data warga dan uang warga di web ini. Warga melihat pengumuman dan agenda wilayahnya dari halaman publik wilayahnya.</p>' +
+      '<div class="baris-aksi"><a class="btn" href="#/daftar-wilayah">' + ik('tambah') + 'Daftarkan wilayah RT/RW</a><a class="btn btn-garis" href="#/masuk">' + ik('kunci') + 'Masuk pengurus</a></div></div>' +
+      '<div class="pahlawan-gambar">' + ilustrasiKampung() + '</div></section>' +
+      '<section class="langkah-wadah" aria-labelledby="judulFitur"><div class="judul-baris"><h2 id="judulFitur">Fitur web</h2><span class="judul-sub">' + fitur.length + ' hal yang bisa dikerjakan pengurus dan warga</span></div>' +
+      '<ol class="langkah-grid stagger">' + fitur.map(function (f, i) {
+        return '<li class="langkah p-' + f.w + '"><span class="langkah-no">0' + (i + 1) + '</span><span class="langkah-ikon">' + ik(f.ik) + '</span><h3>' + f.j + '</h3><p>' + f.d + '</p></li>';
+      }).join('') + '</ol></section>' +
+      '<div class="tumpuk">' +
+      '<section class="kartu" aria-labelledby="judulDaftar"><h2 id="judulDaftar">Cara mendaftarkan wilayah</h2>' +
+      '<ol class="daftar stagger">' + daftar.map(function (s, i) {
+        return '<li><span class="avatar">' + (i + 1) + '</span><div class="utama-baris"><b style="white-space:normal">' + s.j + '</b><small>' + s.d + '</small></div></li>';
+      }).join('') + '</ol></section>' +
+      '<section class="kartu" aria-labelledby="judulMulai"><h2 id="judulMulai">Wilayah Anda belum terdaftar?</h2>' +
+      '<p style="color:var(--redup);margin:0 0 16px">Ketua RT atau Ketua RW mendaftarkan wilayahnya dari tombol di bawah ini. Wilayah baru mulai dari data kosong, pengurus wilayah itu mengisi data warganya sendiri dari awal.</p>' +
+      '<div class="baris-aksi"><a class="btn" href="#/daftar-wilayah">' + ik('tambah') + 'Daftarkan wilayah RT/RW</a><a class="btn btn-garis" href="#/masuk">' + ik('kunci') + 'Masuk pengurus</a></div></section>' +
+      '</div>';
+  };
+
+  /* --- Pendaftaran usaha publik + kode verifikasi (PRD-v11 bab 25).
+     Warga isi formulir -> tersimpan D.pendaftaranUsaha status
+     'menunggu_kode' + kode 6 digit (tidak tampil di publik) ->
+     pengurus kirim kode lewat WA dari panel -> warga isi kode di
+     bagian "Sudah Terima Kode?" -> 'menunggu_persetujuan' ->
+     pengurus setujui/tolak di panel. WA pendaftar hanya untuk
+     verifikasi, tidak pernah tampil di publik (bab 25F). --- */
+  function linkBersih(s) { s = String(s || '').trim(); if (s && !/^https?:\/\//i.test(s)) s = 'https://' + s; return s; }
+  function kodeUsahaBaru() { return String(Math.floor(100000 + Math.random() * 900000)); }
+  /* Keterangan cocok KK (bab 25E): cocokkan nama pemilik dengan nama
+     kepala/anggota KK dan WA pendaftar dengan WA KK. Hanya membaca
+     D.kk. Kembali nama kepala KK yang cocok, atau '' bila tidak ada. */
+  function cocokKKUsaha(p) {
+    var nama = String(p.pemilik || '').trim().toLowerCase(), wa = waNomor(p.waPendaftar), ketemu = '';
+    (D.kk || []).forEach(function (k) {
+      if (ketemu) return;
+      var namaCocok = !!nama && (String(k.kepala || '').trim().toLowerCase() === nama || (k.anggota || []).some(function (a) { return String(a.nama || '').trim().toLowerCase() === nama; }));
+      var waCocok = !!wa && waNomor(k.wa) === wa;
+      if (namaCocok || waCocok) ketemu = k.kepala;
+    });
+    return ketemu;
+  }
+  function keteranganKKUsaha(p) {
+    var cocok = cocokKKUsaha(p);
+    return cocok ? '<span class="lencana" style="white-space:normal">' + ik('cek') + 'Cocok dengan data KK: ' + e(cocok) + '</span>' : '<span class="lencana netral" style="white-space:normal">Tidak ditemukan di data KK</span>';
+  }
+  function ringkasanPendaftaranUsaha(p) {
+    var baris = [['Nama usaha', p.nama], ['Pemilik', p.pemilik], ['Jenis', p.jenis], ['No WA usaha', p.wa], ['Alamat', p.alamat]];
+    if (p.jam) baris.push(['Jam buka', p.jam]);
+    if (p.ket) baris.push(['Keterangan', p.ket]);
+    if (p.link) baris.push([p.jenisPendaftaran === 'tambah_link' ? 'Link web baru' : 'Link usaha', p.link]);
+    return '<ul class="daftar">' + baris.map(function (b) { return '<li><div class="utama-baris"><b>' + e(b[0]) + '</b><small style="overflow-wrap:anywhere">' + e(b[1]) + '</small></div></li>'; }).join('') + '</ul>';
+  }
+  function bagianKodeUsahaHtml(prefix) {
+    return '<div class="kartu" style="margin-top:16px"><h2 style="font-size:20px;margin-bottom:6px">Sudah Terima Kode?</h2>' +
+      '<p style="color:var(--redup);margin:0 0 16px">Pengurus mengirim kode 6 digit ke nomor WhatsApp pendaftar. Isi nomor WhatsApp pendaftar dan kode itu di sini. Formulir yang sudah diisi tidak perlu diisi ulang.</p>' +
+      '<form id="fKode' + prefix + '">' +
+      bid('waKode' + prefix, 'No WA pendaftar', '<input id="waKode' + prefix + '" name="waPendaftar" inputmode="tel" placeholder="08xxxxxxxxxx">') +
+      bid('kode' + prefix, 'Kode 6 digit dari pengurus', '<input id="kode' + prefix + '" name="kode" inputmode="numeric" maxlength="6" placeholder="mis. 123456">') +
+      '<p id="pesanKode' + prefix + '" role="alert" style="color:var(--bahaya);font-weight:700;margin:0 0 12px"></p>' +
+      '<button class="btn" type="submit">' + ik('kunci') + 'Periksa Kode</button></form>' +
+      '<div id="ringkasanKode' + prefix + '" style="margin-top:16px"></div></div>';
+  }
+  function pasangKodeUsaha(prefix, jenisPendaftaran) {
+    var f = $('#fKode' + prefix); if (!f) return;
+    f.addEventListener('submit', function (ev) {
+      ev.preventDefault();
+      var pesan = $('#pesanKode' + prefix), wadah = $('#ringkasanKode' + prefix);
+      var wa = waNomor(f.waPendaftar.value), kode = f.kode.value.trim();
+      var p = (D.pendaftaranUsaha || []).filter(function (x) { return x.jenisPendaftaran === jenisPendaftaran && x.status === 'menunggu_kode' && waNomor(x.waPendaftar) === wa; })[0];
+      if (!p) { pesan.textContent = 'Pendaftaran dengan nomor WhatsApp itu tidak ditemukan. Periksa lagi nomornya, atau isi formulir pendaftaran dulu.'; wadah.innerHTML = ''; return; }
+      if (String(p.kode) !== kode) { pesan.textContent = 'Kode tidak cocok. Periksa lagi kode dari pengurus, lalu coba lagi.'; wadah.innerHTML = ''; return; }
+      pesan.textContent = '';
+      wadah.innerHTML = '<p style="color:var(--redup);margin:0 0 12px">Kode benar. Ini ringkasan yang sudah Anda isi:</p>' + ringkasanPendaftaranUsaha(p) +
+        '<div class="baris-aksi" style="margin-top:12px"><button class="btn" type="button" id="btnVerif' + prefix + '">' + ik('cek') + 'Kirim untuk Diverifikasi</button></div>';
+      $('#btnVerif' + prefix).addEventListener('click', function () {
+        p.status = 'menunggu_persetujuan'; simpan();
+        wadah.innerHTML = '<p style="margin:0"><b>Terkirim.</b> Pengurus akan memeriksa pendaftaran Anda. Usaha tampil di daftar sesudah pengurus menyetujui.</p>';
+        toast('Terkirim untuk diverifikasi pengurus');
+      });
+    });
+  }
+  function wadahFormUsaha(judul, sub, isiHtml) {
+    return '<div style="max-width:640px;margin:0 auto"><a class="btn btn-garis btn-kecil" href="#/usaha">' + ik('kiri') + 'Kembali ke daftar usaha</a>' +
+      '<div class="kartu" style="margin-top:16px"><h1 style="font-size:22px;margin-bottom:6px">' + judul + '</h1>' +
+      (sub ? '<p style="color:var(--redup);margin:0 0 16px">' + sub + '</p>' : '') + isiHtml + '</div>';
+  }
+  HALPUB['daftar-usaha'] = function () {
+    return wadahFormUsaha('Daftarkan Usaha', 'Isi formulir ini untuk mendaftarkan usaha Anda. Pengurus mengirim kode verifikasi ke nomor WhatsApp pendaftar. Usaha tampil di daftar sesudah pengurus menyetujui.',
+      '<div id="wadahFormDaftarUsaha"><form id="fDaftarUsaha">' +
+      bid('duNama', 'Nama usaha (wajib)', '<input id="duNama" name="nama" maxlength="90">') +
+      bid('duPemilik', 'Nama pemilik (wajib)', '<input id="duPemilik" name="pemilik" maxlength="60">') +
+      bid('duWaPendaftar', 'No WA pendaftar (wajib, untuk kode verifikasi)', '<input id="duWaPendaftar" name="waPendaftar" inputmode="tel" placeholder="08xxxxxxxxxx">', 'Nomor ini hanya untuk menerima kode dari pengurus. Nomor ini tidak tampil di daftar usaha.') +
+      bid('duWa', 'No WA usaha (wajib, tampil di kartu usaha)', '<input id="duWa" name="wa" inputmode="tel" placeholder="08xxxxxxxxxx">', 'Nomor ini yang diklik pembeli pada tombol Chat WA. Boleh sama atau beda dengan nomor WA pendaftar.') +
+      bid('duJenis', 'Jenis usaha', '<select id="duJenis" name="jenis">' + opsi(JENIS_USAHA, 'Makanan & Minuman') + '</select>') +
+      bid('duAlamat', 'Alamat (wajib)', '<input id="duAlamat" name="alamat" maxlength="90">') +
+      bid('duJam', 'Jam buka (opsional)', '<input id="duJam" name="jam" maxlength="20" placeholder="mis. 07:00–17:00">') +
+      bid('duKet', 'Keterangan (opsional)', '<input id="duKet" name="ket" maxlength="120">') +
+      bid('duLink', 'Link usaha (opsional)', '<input id="duLink" name="link" inputmode="url" placeholder="https://…">', 'Belum punya link web usaha? Buat dulu di web UMKM lewat tombol Buat Web Usaha di daftar usaha, lalu linknya bisa ditambahkan kapan saja.') +
+      '<p id="pesanDaftarUsaha" role="alert" style="color:var(--bahaya);font-weight:700;margin:0 0 12px"></p>' +
+      '<button class="btn" type="submit">' + ik('cek') + 'Kirim Pendaftaran</button></form></div>') +
+      bagianKodeUsahaHtml('Du') + '</div>';
+  };
+  HALPUB['daftar-usahaPasca'] = function () {
+    pasangKodeUsaha('Du', 'usaha_baru');
+    $('#fDaftarUsaha').addEventListener('submit', function (ev) {
+      ev.preventDefault(); var f = ev.target, pesan = $('#pesanDaftarUsaha');
+      var kurang = !f.nama.value.trim() ? f.nama : !f.pemilik.value.trim() ? f.pemilik : !waNomor(f.waPendaftar.value) ? f.waPendaftar : !waNomor(f.wa.value) ? f.wa : !f.alamat.value.trim() ? f.alamat : null;
+      if (kurang) { kurang.focus(); pesan.textContent = 'Nama usaha, nama pemilik, kedua nomor WhatsApp, dan alamat wajib diisi.'; return; }
+      D.pendaftaranUsaha.push({ id: idBaru('pu'), jenisPendaftaran: 'usaha_baru', nama: f.nama.value.trim(), pemilik: f.pemilik.value.trim(), waPendaftar: waNomor(f.waPendaftar.value), wa: waNomor(f.wa.value), jenis: f.jenis.value, alamat: f.alamat.value.trim(), jam: f.jam.value.trim(), ket: f.ket.value.trim(), link: linkBersih(f.link.value), status: 'menunggu_kode', kode: kodeUsahaBaru(), dibuat: hariIni() });
+      simpan();
+      $('#wadahFormDaftarUsaha').innerHTML = '<p style="margin:0"><b>Pendaftaran tersimpan.</b> Pengurus akan mengirim kode 6 digit ke nomor WhatsApp pendaftar Anda. Sesudah menerima kode, isi bagian <b>Sudah Terima Kode?</b> di bawah ini. Usaha Anda tampil di daftar sesudah pengurus menyetujui.</p>';
+      toast('Pendaftaran tersimpan, menunggu kode dari pengurus');
+    });
+  };
+  HALPUB['tambah-link-usaha'] = function () {
+    return wadahFormUsaha('Tambahkan Link Web', 'Untuk usaha yang sudah tampil di daftar usaha. Isi nama usaha persis seperti di daftar, nomor WhatsApp pendaftar, dan link web usaha Anda. Pengurus mengirim kode verifikasi ke nomor WhatsApp pendaftar.',
+      '<div id="wadahFormTambahLink"><form id="fTambahLink">' +
+      bid('tlNama', 'Nama usaha (wajib)', '<input id="tlNama" name="nama" maxlength="90">') +
+      bid('tlWaPendaftar', 'No WA pendaftar (wajib, untuk kode verifikasi)', '<input id="tlWaPendaftar" name="waPendaftar" inputmode="tel" placeholder="08xxxxxxxxxx">', 'Nomor ini hanya untuk menerima kode dari pengurus. Nomor ini tidak tampil di daftar usaha.') +
+      bid('tlLink', 'Link web UMKM (wajib)', '<input id="tlLink" name="link" inputmode="url" placeholder="https://…">', 'Belum punya web usaha? Buat dulu lewat tombol Buat Web Usaha di daftar usaha.') +
+      '<p id="pesanTambahLink" role="alert" style="color:var(--bahaya);font-weight:700;margin:0 0 12px"></p>' +
+      '<button class="btn" type="submit">' + ik('cek') + 'Kirim Permintaan</button></form></div>') +
+      bagianKodeUsahaHtml('Tl') + '</div>';
+  };
+  HALPUB['tambah-link-usahaPasca'] = function () {
+    pasangKodeUsaha('Tl', 'tambah_link');
+    $('#fTambahLink').addEventListener('submit', function (ev) {
+      ev.preventDefault(); var f = ev.target, pesan = $('#pesanTambahLink');
+      var nama = f.nama.value.trim(), wa = waNomor(f.waPendaftar.value), link = linkBersih(f.link.value);
+      if (!nama || !wa || !link) { (!nama ? f.nama : !wa ? f.waPendaftar : f.link).focus(); pesan.textContent = 'Nama usaha, nomor WhatsApp pendaftar, dan link web wajib diisi.'; return; }
+      var u = (D.usaha || []).filter(function (x) { return x.aktif && String(x.nama || '').trim().toLowerCase() === nama.toLowerCase(); })[0];
+      if (!u) { pesan.textContent = 'Usaha dengan nama itu tidak ditemukan di daftar usaha. Periksa lagi ejaan namanya, atau daftarkan usaha dulu lewat tombol Daftarkan Usaha.'; return; }
+      D.pendaftaranUsaha.push({ id: idBaru('pu'), jenisPendaftaran: 'tambah_link', usahaId: u.id, nama: u.nama, pemilik: u.pemilik, waPendaftar: wa, wa: u.wa, jenis: u.jenis, alamat: u.alamat, jam: u.jam || '', ket: '', link: link, status: 'menunggu_kode', kode: kodeUsahaBaru(), dibuat: hariIni() });
+      simpan();
+      $('#wadahFormTambahLink').innerHTML = '<p style="margin:0"><b>Permintaan tersimpan.</b> Pengurus akan mengirim kode 6 digit ke nomor WhatsApp pendaftar Anda. Sesudah menerima kode, isi bagian <b>Sudah Terima Kode?</b> di bawah ini. Link tampil di kartu usaha sesudah pengurus menyetujui.</p>';
+      toast('Permintaan tersimpan, menunggu kode dari pengurus');
+    });
+  };
+
   /* Kartu sempit di tengah, pakai komponen yang sudah ada (.kartu, .form-grid,
      .bidang, .btn, .lencana) — tanpa gaya baru. */
   function kartuAuth(judul, sub, isiHtml) {
@@ -3325,9 +3624,7 @@
       bid('wProv', 'Provinsi', '<input id="wProv" name="provinsi">') + '</div>' +
       '<datalist id="saranKel"></datalist><datalist id="saranKec"></datalist>' +
       '<div id="wadahRwInduk"><div class="form-grid">' +
-      bid('wRw', 'RW induk (pilih bila sudah terdaftar)', '<select id="wRw" name="rw"><option value="">Memuat RW\u2026</option></select>') +
-      bid('wRwKetik', 'Nomor RW induk (ketik bila RW belum terdaftar)', '<input id="wRwKetik" name="rwKetik" maxlength="3" inputmode="numeric" placeholder="Contoh: 13">', 'Isi salah satu saja. Bila RW dipilih dari daftar, ketikan nomor diabaikan.') + '</div>' +
-      '<p id="catatanRw" style="color:var(--redup);font-size:13px;margin:0 0 14px"></p></div>' +
+      bid('wRwKetik', 'Nomor RW induk', '<input id="wRwKetik" name="rwKetik" maxlength="3" inputmode="numeric" placeholder="Contoh: 13">', 'Nomor RW tempat RT ini berada. Contoh RT 07 di bawah RW 13, isi 13.') + '</div></div>' +
       '<div id="pratinjauSlug" aria-live="polite"></div>' +
       '<div id="rtCalon"></div>' +
       '<h2 style="font-size:16px;margin:0 0 12px">Kartu awal wilayah (opsional)</h2>' +
@@ -3351,23 +3648,29 @@
        sama dengan slug yang dibuat server. Web tidak mengirim slug. */
     function kunciTeks(s) { return String(s == null ? '' : s).toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, ''); }
     function nomorNorm(s) { var d = String(s == null ? '' : s).replace(/\D/g, ''); if (!d) return ''; var n = d.replace(/^0+/, '') || '0'; return n.length < 2 ? '0' + n : n; }
+    /* Formula slug v10 (PRD-v10 bab 23A): dimulai dari kota —
+       RW kota-kecamatan-kelurahan-rwNN, RT kota-kecamatan-kelurahan-
+       rwNN-rtNN; segmen kota/kecamatan/rw kosong dilewati. Sama persis
+       dengan server (migrasi-v10-slug.sql). */
     function slugDariIsian() {
       var nomor = f.nomor.value.trim();
       if (!/^\d{1,3}$/.test(nomor)) return '';
       var kelK = kunciTeks(f.kelurahan.value);
       if (!kelK) return '';
-      var kecK = kunciTeks(f.kecamatan.value), nomorN = nomorNorm(nomor);
-      if (f.jenis.value === 'rw') return 'rw' + nomorN + '-' + kelK + (kecK ? '-' + kecK : '');
+      var kotaK = kunciTeks(f.kota ? f.kota.value : ''), kecK = kunciTeks(f.kecamatan.value), nomorN = nomorNorm(nomor);
+      var awalan = (kotaK ? kotaK + '-' : '') + (kecK ? kecK + '-' : '') + kelK;
+      if (f.jenis.value === 'rw') return awalan + '-rw' + nomorN;
+      /* PRD-v10 bab 24C: RT hanya mengetik nomor RW induknya sendiri —
+         formulir tidak lagi menampilkan daftar RW terdaftar. */
       var rwN = '';
-      if (f.rw.value) { var w = cariWilayah(f.rw.value); if (w) rwN = nomorNorm(w.nomor); }
-      else if (f.rwKetik && /^\d{1,3}$/.test(f.rwKetik.value.trim())) rwN = nomorNorm(f.rwKetik.value.trim());
-      return 'rt' + nomorN + (rwN ? '-rw' + rwN : '') + '-' + kelK + (kecK ? '-' + kecK : '');
+      if (f.rwKetik && /^\d{1,3}$/.test(f.rwKetik.value.trim())) rwN = nomorNorm(f.rwKetik.value.trim());
+      return awalan + (rwN ? '-rw' + rwN : '') + '-rt' + nomorN;
     }
     function segarkanSlug() {
       var el = $('#pratinjauSlug'); if (!el) return;
       var s = slugDariIsian();
       el.innerHTML = s
-        ? '<p style="background:var(--permukaan-2);border:1px solid var(--garis);border-radius:12px;padding:12px;margin:0 0 14px">Alamat web (slug): <b>' + e(s) + '</b><br><span style="color:var(--redup);font-size:13px">Periksa ejaan kelurahan dan kecamatan \u2014 slug terkunci sesudah wilayah aktif.</span></p>'
+        ? '<p style="background:var(--permukaan-2);border:1px solid var(--garis);border-radius:12px;padding:12px;margin:0 0 14px">Alamat web (slug): <b>' + e(s) + '</b><br><span style="color:var(--redup);font-size:13px">Periksa ejaan kota, kecamatan, dan kelurahan \u2014 slug terkunci sesudah wilayah aktif.</span></p>'
         : '<p style="color:var(--redup);font-size:13px;margin:0 0 14px">Isi nomor dan kelurahan untuk melihat alamat web (slug).</p>';
     }
     /* RT calon (PRD UI 3 langkah 4): hanya pemberitahuan untuk pendaftar RW.
@@ -3406,38 +3709,22 @@
       if (/offline|failed to fetch|network/i.test(m)) return 'Tidak bisa terhubung ke server. Periksa internet lalu coba lagi.';
       return m || 'Pendaftaran gagal. Coba lagi.';
     }
+    /* Saran ejaan kelurahan/kecamatan dari wilayah aktif yang sudah
+       dimuat (PRD 7A). Daftar RW terdaftar tidak lagi ditampilkan ke
+       pendaftar (PRD-v10 bab 24C). */
     muatWilayah().then(function (semua) {
-      var rw = semua.filter(function (w) { return w.jenis === 'rw'; });
-      aturHtml('wRw', rw.length ? '<option value="">\u2014 Pilih RW induk \u2014</option>' + rw.map(function (w) {
-        return '<option value="' + e(w.id) + '">' + e(labelWilayah(w)) + '</option>';
-      }).join('') : '<option value="">Belum ada RW</option>');
-      pasangPencarianSelect($('#wRw'));
-      catatOpsiPenuh($('#wRw'));
-      var ct = $('#catatanRw'); if (ct) ct.textContent = rw.length ? '' : 'Belum ada RW terdaftar \u2014 ketik nomor RW induk di atas, persetujuan oleh Superadmin.';
-      /* Saran ejaan dari wilayah aktif yang sudah dimuat (PRD 7A). */
       var kelSet = {}, kecSet = {};
       semua.forEach(function (w) { if (w.kelurahan) kelSet[w.kelurahan] = 1; if (w.kecamatan) kecSet[w.kecamatan] = 1; });
       var opsiSaran = function (o) { return Object.keys(o).sort().map(function (v) { return '<option value="' + e(v) + '">'; }).join(''); };
       aturHtml('saranKel', opsiSaran(kelSet));
       aturHtml('saranKec', opsiSaran(kecSet));
       segarkanSemua();
-    }).catch(function () {
-      aturHtml('wRw', '<option value="">Tidak bisa memuat RW</option>');
-      pasangPencarianSelect($('#wRw'));
-      catatOpsiPenuh($('#wRw'));
-    });
+    }).catch(function () {});
     $('#wJenis').addEventListener('change', function () {
       $('#wadahRwInduk').style.display = this.value === 'rt' ? '' : 'none';
       segarkanSemua();
     });
-    /* RW dipilih dari daftar mengalahkan ketikan nomor (sama seperti server):
-       ketikan dikosongkan dan dikunci supaya tidak membingungkan. */
-    $('#wRw').addEventListener('change', function () {
-      var ketik = $('#wRwKetik');
-      if (ketik) { if (this.value) ketik.value = ''; ketik.disabled = !!this.value; }
-      segarkanSemua();
-    });
-    ['wNomor', 'wKel', 'wKec', 'wRwKetik'].forEach(function (id) {
+    ['wNomor', 'wKel', 'wKec', 'wKota', 'wRwKetik'].forEach(function (id) {
       var el = document.getElementById(id);
       if (el) el.addEventListener('input', segarkanSemua);
     });
@@ -3449,7 +3736,7 @@
       var jenis = f.jenis.value, nomor = f.nomor.value.trim(), kel = f.kelurahan.value.trim(),
         kec = f.kecamatan.value.trim(), kota = f.kota.value.trim(), prov = f.provinsi.value.trim(),
         ketua = f.ketua.value.trim(), wa = f.wa.value.trim(), email = f.email.value.trim(),
-        rwId = f.jenis.value === 'rt' ? f.rw.value : '',
+        rwId = '',
         rwKetik = jenis === 'rt' && f.rwKetik ? f.rwKetik.value.trim() : '';
       if (!/^\d{1,3}$/.test(nomor)) { galat.textContent = 'Nomor wilayah wajib diisi (angka).'; $('#wNomor').focus(); return; }
       if (!kel) { galat.textContent = 'Kelurahan wajib diisi.'; $('#wKel').focus(); return; }
@@ -3472,8 +3759,9 @@
       /* p_rw_nomor_diminta (tanda tangan baru 11 param) hanya dikirim bila RT
          mengetik nomor RW induk: server lama 10 param tetap menerima
          pendaftaran biasa, dan server baru memakai nilai bawaan NULL bila
-         param ini tidak dikirim. Bila RW dipilih dari daftar, server
-         mengambil nomornya dari RW itu sendiri. */
+         param ini tidak dikirim. p_rw_induk_id selalu null sejak bab 24C
+         (formulir tidak lagi memilih RW dari daftar); server mencocokkan
+         RW induk dari nomor ketikan + kelurahan/kecamatan. */
       if (!rwId && rwKetik) paramDasar.p_rw_nomor_diminta = rwKetik;
       var fungsiTidakAda = function (x) { return /could not find the function|function .* does not exist|pgrst202|schema cache/i.test((x && x.message) || ''); };
       /* Kirim pendaftaran (T6.1.4): param kartu awal (14 param) dicoba
@@ -3665,6 +3953,87 @@
     if (b) b.addEventListener('click', function () {
       if (history.length > 1) history.back(); else location.hash = '#/';
     });
+  };
+
+  /* --- Petunjuk Penggunaan (v9, PRD 21): catatan cara pakai bendahara
+     tinggal di panel, bukan berkas terpisah. Isi persis
+     DRAF-CEKLIS-BENDAHARA-V8-2026-12-02.md (8 topik, bahasa
+     sehari-hari, subjek jelas); statis, tanpa field data baru. --- */
+  var PETUNJUK_TOPIK = [
+    { j: 'Urutan Awal, Jangan Dibalik', isi: [
+      'Bendahara atur dulu besar iuran di menu Pengaturan. Iuran lama untuk bulan lama, iuran baru mulai bulan berubah.',
+      'Sesudah itu bendahara isi hutang lama tiap keluarga. Isinya total uang dari buku manual, bukan jumlah bulan.',
+      'Bendahara isi saldo awal kas sekali di Pengaturan. Sesudah itu saldo jalan sendiri dari uang masuk dan keluar.'
+    ] },
+    { j: 'Cara Isi Hutang Lama', isi: [
+      'Ketua RT buat KK dulu di menu Warga. Bendahara buka KK itu lewat Ubah KK, lalu cari bagian Hutang lama iuran.',
+      'Bendahara isi Nominal hutang lama dengan angka rupiah. Contoh hutang 1 tahun total 540 ribu, bendahara isi 540000.',
+      'Bendahara isi Keterangan hutang lama. Contoh tulisannya: tunggakan iuran selama 1 tahun.',
+      'Keterangan wajib diisi kalau nominal diisi. Rincian per bulan tidak perlu diisi di web.',
+      'Kalau warga mau lihat rincian hutang, bendahara tunjukkan buku manual. Web hanya menyimpan totalnya.',
+      'Tagihan iuran mulai dari bulan keluarga dibuat di web. Bulan sebelum keluarga dibuat tidak ditagih.',
+      'Hutang sesudah keluarga dibuat tidak diisi manual. Web membentuk hutang itu dari tagihan bulanan yang belum dibayar.',
+      'Hutang lama hanya diisi sekali untuk tiap keluarga. Isinya hanya saat pertama kali pindah dari buku manual ke web.'
+    ] },
+    { j: 'Cara Catat Bayaran Warga', isi: [
+      'Semua bayaran dicatat manual oleh bendahara. Uang tunai dan transfer sama saja, bendahara yang klik di web.',
+      'Kalau warga bayar pas satu bulan penuh, bendahara klik Tandai lunas. Tombol itu ada di menu Iuran, tab Per bulan.',
+      'Kalau warga bayar cicil atau jumlah bebas, bendahara pakai Bayar dinamis. Bendahara isi jumlah uang yang diterima.',
+      'Uang dari Bayar dinamis dipakai untuk hutang lama paling dulu. Sesudah hutang lama lunas, uang dipakai untuk bulan tertua.',
+      'Warga boleh cicil 2 kali dalam satu bulan. Contoh tagihan 50 ribu, warga setor 10 ribu, sisa 40 ribu dan statusnya Sebagian.',
+      'Kalau satu bulan belum lunas penuh, sisa bulan itu jadi tunggakan. Bayaran berikutnya dipakai untuk sisa tertua dulu.',
+      'Bendahara juga bisa catat bayar sebagian untuk satu bulan pilihan. Bendahara pilih bulannya, lalu bendahara isi jumlah uangnya.',
+      'Bayar sebagian hanya mengurangi bulan pilihan itu. Hutang lama dan bulan lain tidak berubah.',
+      'Kalau uang bayar sebagian lebih dari sisa bulan itu, lebihnya jadi kredit. Kredit dipakai untuk bulan berikutnya.',
+      'Semua bayaran masuk ke kas otomatis. Bendahara tidak perlu catat lagi di menu Kas.',
+      'Kalau bendahara salah catat, bendahara batalkan dulu catatan itu. Sesudah batal, bendahara isi ulang yang benar.',
+      'Catatan yang dibatalkan tercatat di log. Uang di kas ikut batal otomatis.'
+    ] },
+    { j: 'Bayar Setahun Dan Uang Sumbangan', isi: [
+      'Kalau warga bayar setahun, bendahara pakai Bayar dinamis. Contoh iuran 50 ribu kali 12 bulan jadi 600 ribu.',
+      'Uang itu dipakai untuk hutang lama dulu, lalu tagihan yang sudah ada. Sisa uang jadi kredit untuk bulan berikutnya.',
+      'Bulan berikutnya terbayar otomatis dari kredit. Bendahara tidak perlu klik lagi.',
+      'Kalau besar iuran naik, kredit habis lebih cepat. Bulan yang uangnya kurang tampil Sebagian.',
+      'Kalau warga memberi uang lebih dan uang lebih itu sumbangan, bendahara jangan masukkan ke Bayar dinamis. Bendahara catat uang sumbangan itu di menu Kas, kategori Donasi.',
+      'Bendahara tulis keterangannya dengan jelas. Contoh: sumbangan kelebihan bayar iuran dari Bapak X.'
+    ] },
+    { j: 'Cara Lihat Total Tunggakan Warga', isi: [
+      'Tab Iuran Per bulan hanya menampilkan satu bulan. Contoh bulan Desember saja tampil 50 ribu.',
+      'Total tunggakan semua bulan ada di menu Report Tunggakan. Total itu sudah termasuk sisa hutang lama.',
+      'Di Bayar dinamis juga tampil total tunggakan. Hutang lama tampil satu baris lengkap dengan keterangannya.',
+      'Di Ringkasan ada kartu Perlu diingatkan. Warga yang masih berhutang masuk daftar di kartu itu.'
+    ] },
+    { j: 'Cara Ingatkan Warga Lewat WA', isi: [
+      'Bendahara buka Report Tunggakan atau kartu Perlu diingatkan. Bendahara ketuk tombol Ingatkan untuk warga itu.',
+      'WA di HP bendahara terbuka sendiri. Pesannya sudah terisi rincian bulan, hutang lama, dan total sisa.',
+      'Bendahara baca pesan itu dulu. Bendahara boleh ubah tulisan pesan, lalu bendahara ketuk kirim.',
+      'Web tidak mengirim pesan otomatis. Bendahara sendiri yang mengirim pesan WA itu.',
+      'Warga membayar di luar web, langsung ke bendahara. Bendahara mencatat bayaran warga itu di web.',
+      'Kalau nomor WA warga kosong, tombol Ingatkan tidak muncul. Di Report tampil tulisan WA kosong.'
+    ] },
+    { j: 'Kas, File CSV, Dan Impor File Lama', isi: [
+      'Menu Kas dipakai untuk uang masuk dan uang keluar. Pilihan kategori dasar sudah disiapkan di web.',
+      'Kalau kategori yang bendahara butuhkan belum ada, bendahara bisa tambah kategori sendiri. Kategori baru itu tersimpan.',
+      'Keterangan wajib diisi untuk tiap uang masuk dan keluar. Kategori kas RT dan kategori kas RW terpisah.',
+      'File CSV Kas Utama isinya tanggal, keterangan, kategori, masuk, keluar, saldo, sumber, dan ref.',
+      'Di bagian bawah file CSV kas ada blok RINGKASAN. Isinya saldo awal, total masuk, total keluar, dan saldo akhir.',
+      'File CSV Iuran isinya per keluarga. Ada status dan sisa tiap bulan, total sisa, dan tanggal bayar terakhir.',
+      'File CSV Iuran juga ada kolom hutang lama. Isinya sisa hutang lama dan keterangan hutang lama.',
+      'Sebelum bendahara impor file lama, web memberi peringatan dulu. File format lama bisa membuat hitungan dobel.',
+      'Bendahara baca peringatan itu dulu. Impor hanya jalan sesudah bendahara setuju.'
+    ] },
+    { j: 'Hal Yang Perlu Bendahara Tahu', isi: [
+      'Data uang sekarang masih tersimpan per perangkat. Data di dua HP belum otomatis sama.',
+      'Hutang lama di web hanya total dan keterangan. Rincian hutang per bulan tetap ada di buku manual bendahara.',
+      'Mode demo selalu mulai dari data contoh. Mode asli menyimpan data di perangkat bendahara.'
+    ] }
+  ];
+  HAL.petunjuk = function () {
+    return kepalaHal('Petunjuk Penggunaan', 'Cara memakai web bagian uang dan cara mengisi formulirnya untuk bendahara. Semua angka contoh memakai data contoh, bukan data asli warga.') +
+      '<div class="tumpuk">' + PETUNJUK_TOPIK.map(function (t, i) {
+        return '<details class="kartu petunjuk-topik"' + (i === 0 ? ' open' : '') + '><summary>' + e(t.j) + '</summary><div class="petunjuk-isi"><ol>' +
+          t.isi.map(function (p) { return '<li>' + e(p) + '</li>'; }).join('') + '</ol></div></details>';
+      }).join('') + '</div>';
   };
 
   /* --- Akun saya (menu panel baru): profil, kontak sendiri, ganti PIN,
