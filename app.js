@@ -1560,6 +1560,11 @@
       if (r.hal !== tujuan) { location.hash = '#/panel/' + tujuan; toast('Menu ini bukan untuk peran Anda', 'bahaya'); return; }
     }
     document.body.classList.toggle('panel', panel);
+    /* Perkenalan bersih (koreksi Masdan 4 Des 2026): halaman perkenalan
+       hanya pintu daftar wilayah (+ demo). Nav bawah publik dan tombol
+       Pengurus disembunyikan supaya pengunjung tidak masuk ke halaman
+       berisi data wilayah. */
+    document.body.classList.toggle('perkenalan', r.hal === 'perkenalan');
     $('#merekSub').textContent = panel ? 'Panel pengurus' : 'Layanan warga';
     /* PRD-v10 bab 24D: kepala halaman perkenalan umum ("Web RT/RW"),
        tanpa nama wilayah tertentu; halaman lain tetap nama wilayah/tema. */
@@ -3511,7 +3516,7 @@
       '<div class="pahlawan-teks"><small>Web untuk RT dan RW</small>' +
       '<h1>Satu web untuk <em>RT dan RW</em> Anda.</h1>' +
       '<p>Semua kabar wilayah ada di satu tempat. Pengurus menyampaikan pengumuman, agenda, dan informasi penting, warga membacanya kapan saja langsung dari HP.</p>' +
-      '<div class="baris-aksi"><a class="btn" href="#/daftar-wilayah">' + ik('tambah') + 'Daftarkan wilayah RT/RW</a><a class="btn btn-garis" href="#/masuk">' + ik('kunci') + 'Masuk pengurus</a></div></div>' +
+      '<div class="baris-aksi"><a class="btn" href="#/daftar-wilayah">' + ik('tambah') + 'Daftarkan wilayah RT/RW</a><a class="btn btn-garis" href="/?demo">' + ik('info') + 'Lihat demo</a></div></div>' +
       '<div class="pahlawan-gambar">' + ilustrasiKampung() + '</div></section>' +
       '<section class="langkah-wadah" aria-labelledby="judulFitur"><div class="judul-baris"><h2 id="judulFitur">Fitur web</h2><span class="judul-sub">' + fitur.length + ' hal yang bisa dikerjakan pengurus dan warga</span></div>' +
       '<ol class="langkah-grid stagger">' + fitur.map(function (f, i) {
@@ -3524,7 +3529,7 @@
       }).join('') + '</ol></section>' +
       '<section class="kartu" aria-labelledby="judulMulai"><h2 id="judulMulai">Wilayah Anda belum terdaftar?</h2>' +
       '<p style="color:var(--redup);margin:0 0 16px">Ketua RT atau Ketua RW mendaftarkan wilayahnya dari tombol di bawah ini. Wilayah baru mulai dari data kosong, pengurus wilayah itu mengisi data warganya sendiri dari awal.</p>' +
-      '<div class="baris-aksi"><a class="btn" href="#/daftar-wilayah">' + ik('tambah') + 'Daftarkan wilayah RT/RW</a><a class="btn btn-garis" href="#/masuk">' + ik('kunci') + 'Masuk pengurus</a></div></section>' +
+      '<div class="baris-aksi"><a class="btn" href="#/daftar-wilayah">' + ik('tambah') + 'Daftarkan wilayah RT/RW</a><a class="btn btn-garis" href="/?demo">' + ik('info') + 'Lihat demo</a></div></section>' +
       '</div>';
   };
 

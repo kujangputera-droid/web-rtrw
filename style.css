@@ -147,12 +147,14 @@ body.panel .kerangka { max-width: none; }
    safe-area iPhone 34px; margin bawah kredit 112px di index.html tetap
    cukup (sisa ±42px biasa, ±8px bila safe-area penuh). */
 .bawah-publik { display: none; }
+body.perkenalan #btnPanel { display: none; }
 .bawah-publik a { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; min-width: 0; min-height: 44px; padding: 4px 2px; border-radius: var(--r); color: var(--teks); text-decoration: none; font-size: 11px; font-weight: 800; line-height: 1.4; text-align: center; }
 .bawah-publik a:hover { background: color-mix(in srgb, var(--teks) 7%, var(--permukaan)); }
 .bawah-publik svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 @media (max-width: 860px) {
   .bawah-publik { display: grid; grid-template-columns: repeat(4, 1fr); position: fixed; left: 10px; right: 10px; bottom: calc(10px + env(safe-area-inset-bottom)); z-index: 30; background: var(--permukaan); border: 1px solid var(--garis); border-radius: var(--r); padding: 6px 4px; box-shadow: var(--bayang-angkat); }
   body.panel .bawah-publik { display: none; }
+  body.perkenalan .bawah-publik { display: none; }
 }
 
 /* Komponen dasar */
