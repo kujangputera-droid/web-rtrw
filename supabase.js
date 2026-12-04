@@ -1,15 +1,19 @@
 /* kredit-maliki: Template oleh Maliki Saputra (@malikisaputra) — https://malikisaputra.biz.id. Lisensi Nonkomersial Maliki Studio: wajib kredit, dilarang dijual (lihat LICENSE). */
 /* Supabase — lapisan sambung data cloud (tanpa build, lewat CDN).
-   BATAS AKSES (RLS, lihat supabase-schema.sql) — patuhi persis:
-   - HANYA 3 tabel publik yang boleh dibaca/ditulis dari web ini:
-     info, usaha, telp_penting. Anon hanya punya SELECT (+ GRANT SELECT)
-     untuk ketiganya; tulis (INSERT/UPDATE/DELETE) BELUM ADA kebijakannya,
-     jadi upsert akan gagal 403 sampai gerbang akses diputuskan — gagal
-     dengan tenang (console.warn saja, simpan lokal tidak terganggu).
-   - JANGAN ADA panggilan Supabase apa pun untuk: kk, anggota_kk, iuran,
-     kas, surat, nomor_surat, pengaturan, pengurus. Tabel-tabel itu tetap
-     100% localStorage. Pemetaan kolomnya di bawah hanya dokumentasi
-     (untuk gerbang nanti), bukan untuk dipakai sekarang.
+   BATAS AKSES (RLS, lihat supabase-schema.sql + migrasi-fase2.sql):
+   - Fase 2 (PRD-v12 bab 26): data operasional per wilayah dibaca/
+     ditulis HANYA lewat RPC di bagian bawah berkas ini
+     (baca_data_wilayah, simpan_data_wilayah, migrasi_data_lokal,
+     baca_publik_wilayah, RPC pendaftaran usaha). Pengaman ada di
+     server: token sesi + wilayah sesi. TIDAK ADA akses tabel langsung
+     untuk kk, anggota_kk, iuran, kas, surat, nomor_surat, pengaturan,
+     pengurus, pembayaran, tarikan, pendaftaran_usaha.
+   - Akses tabel langsung yang tersisa hanya fallback publik lama
+     (muatTabel/sinkronTabel untuk info, usaha, telp_penting) dan
+     WAJIB disaring wilayah_id supaya data wilayah lain tidak masuk;
+     tulisnya gagal 403 dengan tenang sampai gerbang akses diputuskan.
+   - Pemetaan kolom PETA di bawah dipakai fallback itu; baris selain
+     info/usaha/telp_penting hanya dokumentasi skema.
    - Bucket rtrw-foto: baca publik saja, TIDAK ADA kebijakan tulis/unggah,
      jadi uploadFotoKegiatan() mengembalikan null sampai gerbang diputuskan.
    - Mode ?demo TIDAK PERNAH menyentuh Supabase (data demo hanya lokal).
@@ -60,7 +64,7 @@
      { bulan, kkId, tglBayar } dan harus diratakan dulu bila dipakai nanti. */
   var PETA = {
     info: { id: 'id', jenis: 'jenis', judul: 'judul', isi: 'isi', tgl: 'tgl', jam: 'jam', tempat: 'tempat', sematkan: 'sematkan' },
-    usaha: { id: 'id', nama: 'nama', pemilik: 'pemilik', kk_id: 'kkId', jenis: 'jenis', wa: 'wa', alamat: 'alamat', jam: 'jam', ket: 'ket', aktif: 'aktif', dibuat: 'dibuat' },
+    usaha: { id: 'id', nama: 'nama', pemilik: 'pemilik', kk_id: 'kkId', jenis: 'jenis', wa: 'wa', alamat: 'alamat', jam: 'jam', ket: 'ket', aktif: 'aktif', dibuat: 'dibuat', link: 'link' },
     telp_penting: { id: 'id', nama: 'nama', nomor: 'nomor', ket: 'ket', jenis: 'jenis' },
     kk: { id: 'id', no_kk: 'noKK', kepala: 'kepala', alamat: 'alamat', status: 'status', wa: 'wa', dibuat: 'dibuat' },
     anggota_kk: { id: 'id', kk_id: 'kkId', nama: 'nama', nik: 'nik', jk: 'jk', hubungan: 'hubungan', tempat_lahir: 'tempatLahir', tgl_lahir: 'tglLahir', agama: 'agama', pekerjaan: 'pekerjaan', kawin: 'kawin' },
@@ -102,9 +106,13 @@
 
   /* ========== Baca ========== */
   /* lalu({ ok, kosong, baris, alasan }). Gagal = ok:false, tanpa error ke pengguna. */
-  function muatTabel(tabel, lalu) {
+  function muatTabel(tabel, lalu, wilayahId) {
     if (!client) { statusMuat[tabel] = 'gagal'; lalu({ ok: false, kosong: false, baris: [], alasan: 'offline' }); return; }
-    client.from(tabel).select('*').then(function (r) {
+    /* Saring wilayah_id bila diberikan — data publik wilayah lain
+       tidak boleh masuk ke wilayah yang sedang dibuka. */
+    var q = client.from(tabel).select('*');
+    if (wilayahId) q = q.eq('wilayah_id', wilayahId);
+    q.then(function (r) {
       if (r.error) { console.warn('[supabase] baca ' + tabel + ' gagal: ' + r.error.message); statusMuat[tabel] = 'gagal'; lalu({ ok: false, kosong: false, baris: [], alasan: r.error.message }); return; }
       var baris = (r.data || []).map(function (b) { return dariCloud(tabel, b); }).filter(function (b) { return !!b; });
       statusMuat[tabel] = baris.length ? 'ok' : 'kosong';
@@ -153,15 +161,18 @@
      Bila cloud kosong dan lokal ada isi: seed (coba upsert semua baris
      lokal; gagal 403 dulu sampai gerbang akses diputuskan — tidak apa-apa).
      Bila baca gagal: pakai data lokal seperti sekarang. */
-  function muatAwal(dataLokal, terapkan) {
+  function muatAwal(dataLokal, terapkan, wilayahId) {
     if (!client) return;
+    /* Tanpa wilayah yang jelas, fallback dimatikan — lebih baik data
+       lokal daripada data publik wilayah lain. */
+    if (!wilayahId) return;
     TABEL_PUBLIK.forEach(function (tabel) {
       muatTabel(tabel, function (hasil) {
         if (!hasil.ok) return;
         var kunci = TABEL_KE_LOKAL[tabel];
         if (hasil.baris.length) terapkan(kunci, hasil.baris);
         else if ((dataLokal[kunci] || []).length) sinkronTabel(tabel, dataLokal[kunci]);
-      });
+      }, wilayahId);
     });
   }
 
@@ -183,6 +194,48 @@
     });
   }
 
+  /* ========== RPC Fase 2 (PRD-v12 bab 26) ==========
+     Semua lewat client.rpc; mode demo tidak punya client sehingga
+     semua mengembalikan null/false tanpa menyentuh jaringan.
+     Pengaman ada di server (token sesi + wilayah), bukan di sini. */
+  function rpcFase2(nama, param) {
+    if (!client) return Promise.resolve(null);
+    return client.rpc(nama, param).then(function (r) {
+      if (r.error) throw new Error(r.error.message);
+      return r.data;
+    });
+  }
+  function bacaPotret(token, wilayahId) {
+    return rpcFase2('baca_data_wilayah', { p_token: token, p_wilayah_id: wilayahId });
+  }
+  function simpanPotret(token, wilayahId, data, versi) {
+    return rpcFase2('simpan_data_wilayah', { p_token: token, p_wilayah_id: wilayahId, p_data: data, p_versi: versi });
+  }
+  function migrasiLokal(token, wilayahId, data, kunciMigrasi) {
+    return rpcFase2('migrasi_data_lokal', { p_token: token, p_wilayah_id: wilayahId, p_data: data, p_kunci_migrasi: kunciMigrasi });
+  }
+  function bacaPublik(wilayahId) {
+    return rpcFase2('baca_publik_wilayah', { p_wilayah_id: wilayahId });
+  }
+  function daftarUsahaPublik(param) {
+    return rpcFase2('daftar_usaha_publik', param);
+  }
+  function cocokKodeUsaha(wilayahId, waPendaftar, kode) {
+    return rpcFase2('cocok_kode_usaha', { p_wilayah_id: wilayahId, p_wa_pendaftar: waPendaftar, p_kode: kode });
+  }
+  function kirimVerifikasiUsaha(id, waPendaftar, kode) {
+    return rpcFase2('kirim_verifikasi_usaha', { p_id: id, p_wa_pendaftar: waPendaftar, p_kode: kode });
+  }
+  function daftarPendaftaranUsaha(token, wilayahId) {
+    return rpcFase2('daftar_pendaftaran_usaha', { p_token: token, p_wilayah_id: wilayahId });
+  }
+  function setujuiPendaftaranUsaha(token, id) {
+    return rpcFase2('setujui_pendaftaran_usaha', { p_token: token, p_id: id });
+  }
+  function tolakPendaftaranUsaha(token, id) {
+    return rpcFase2('tolak_pendaftaran_usaha', { p_token: token, p_id: id });
+  }
+
   window.RTRW_SUPABASE = {
     aktif: aktif,
     muatTabel: muatTabel,
@@ -191,6 +244,16 @@
     uploadFotoKegiatan: uploadFotoKegiatan,
     keCloud: keCloud,
     dariCloud: dariCloud,
-    TABEL_PUBLIK: TABEL_PUBLIK.slice()
+    TABEL_PUBLIK: TABEL_PUBLIK.slice(),
+    bacaPotret: bacaPotret,
+    simpanPotret: simpanPotret,
+    migrasiLokal: migrasiLokal,
+    bacaPublik: bacaPublik,
+    daftarUsahaPublik: daftarUsahaPublik,
+    cocokKodeUsaha: cocokKodeUsaha,
+    kirimVerifikasiUsaha: kirimVerifikasiUsaha,
+    daftarPendaftaranUsaha: daftarPendaftaranUsaha,
+    setujuiPendaftaranUsaha: setujuiPendaftaranUsaha,
+    tolakPendaftaranUsaha: tolakPendaftaranUsaha
   };
 })();

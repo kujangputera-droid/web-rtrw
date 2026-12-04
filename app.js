@@ -117,13 +117,173 @@
   function simpan() {
     try { localStorage.setItem(KUNCI, JSON.stringify(D)); }
     catch (x) { toast('Gagal menyimpan: memori browser penuh', 'bahaya'); }
+    /* Fase 2: localStorage = cache; server = sumber utama bila potret
+       wilayah sudah termuat (serverAktif). Gagal server tidak pernah
+       menggagalkan simpan lokal. */
+    if (typeof simpanPotretServer === 'function') simpanPotretServer();
   }
   /* Sinkron tabel publik ke Supabase sesudah simpan lokal. Gagal = diam
      (console.warn di supabase.js), simpan lokal tidak pernah gagal karenanya.
      Mode demo tidak pernah menyentuh Supabase. */
   function sinkronPublik(tabel) {
     if (DEMO || !window.RTRW_SUPABASE) return;
+    /* Fase 2: bila potret server aktif, simpan() sudah menulis potret
+       wilayah (termasuk tabel publik) — sinkron tabel lama dilewati
+       supaya tidak ada 2 jalur tulis yang saling menimpa. */
+    if (serverAktif) return;
     window.RTRW_SUPABASE.sinkronTabel(tabel, tabel === 'telp_penting' ? D.telpPenting : D[tabel]);
+  }
+  /* ========== Fase 2 (PRD-v12 bab 26): data operasional per wilayah
+     di Supabase lewat RPC. Logika keuangan v7/v8 tidak diubah; yang
+     diganti hanya sumber muat()/simpan(). localStorage tetap cache.
+     Mode demo tidak pernah menyentuh Supabase. ========== */
+  var serverAktif = false; /* true sesudah baca_data_wilayah berhasil */
+  var versiServer = 0;
+  var wilayahServer = '';
+  var simpanServerTimer = null;
+  var simpanServerJalan = false;
+  function potretDariD() {
+    var p = D.pengaturan || {};
+    return {
+      pengaturan: { rt: p.rt || '', rw: p.rw || '', kelurahan: p.kelurahan || '', kecamatan: p.kecamatan || '', kota: p.kota || '', provinsi: p.provinsi || '', alamat: p.alamat || '', iuran: p.iuran || 0, iuranMulai: p.iuranMulai || '', caraBayar: p.caraBayar || '' },
+      kk: D.kk || [], pembayaran: D.pembayaran || [], tarikan: D.tarikan || [], riwayatNominal: D.riwayatNominal || [],
+      kas: D.kas || [], info: D.info || [], usaha: D.usaha || [],
+      /* Id telp bawaan (tp1-tp8) sama di semua wilayah; beri awalan
+         wilayah saat kirim potret supaya baris antarwilayah tidak
+         saling menimpa di server. Sesudah baca potret, D memakai id
+         berawalan itu apa adanya. */
+      telpPenting: (D.telpPenting || []).map(function (t) {
+        var wid = wilayahServer || (sesi() && sesi().wilayah_id) || '';
+        return (wid && /^tp\d+$/.test(t.id || '')) ? Object.assign({}, t, { id: wid + '-' + t.id }) : t;
+      }),
+      surat: D.surat || [], nomorSurat: D.nomorSurat || { tahun: new Date().getFullYear(), urut: 0 },
+      kategoriTambahan: D.kategoriTambahan || [],
+      /* versiKeuangan ikut potret supaya migrasiKeuanganV8 tidak jalan
+         ulang tiap baca potret (hutang lama tidak bertambah dua kali). */
+      versiKeuangan: Number(D.versiKeuangan) || 8
+    };
+  }
+  /* Potret server dianggap kosong bila semua daftar operasionalnya
+     kosong. Data lokal dianggap berisi bila ada KK/pembayaran/kas/
+     info/usaha/surat/tarikan. Dipakai penjaga anti-timpa di bawah. */
+  function potretKosong(data) {
+    if (!data || typeof data !== 'object') return true;
+    return ['kk', 'pembayaran', 'tarikan', 'kas', 'info', 'usaha', 'surat'].every(function (k) { return !(data[k] && data[k].length); });
+  }
+  function lokalBerisi() {
+    return ['kk', 'pembayaran', 'tarikan', 'kas', 'info', 'usaha', 'surat'].some(function (k) { return D[k] && D[k].length; });
+  }
+  function terapkanPotret(data, versi) {
+    if (!data || typeof data !== 'object') return false;
+    /* Penjaga anti-timpa: potret kosong versi 0 tidak boleh menimpa data
+       lokal yang berisi (wilayah belum migrasi — data bendahara di
+       perangkat ini harus dipindahkan dulu lewat tombol di Pengaturan).
+       Potret kosong berversi > 0 sah (semua data memang dihapus di
+       perangkat lain) dan diterapkan normal. */
+    if (potretKosong(data) && lokalBerisi() && !(Number(versi) > 0)) return false;
+    var pengurusLokal = D.pengurus; /* D.pengurus lokal tidak dimigrasikan (PRD-v12 26E) */
+    var salinan = Object.assign({}, data);
+    /* Potret server selalu berbentuk v8 (kolom hutang lama ada di
+       server). Bila versiKeuangan tidak terbawa, anggap 8 supaya
+       migrasiKeuanganV8 tidak mengonversi ulang. */
+    if (salinan.versiKeuangan == null) salinan.versiKeuangan = 8;
+    var baru = migrasi(salinan);
+    baru.pengurus = pengurusLokal || baru.pengurus || [];
+    baru.pendaftaranUsaha = D.pendaftaranUsaha || [];
+    D = baru;
+    return true;
+  }
+  function muatPotretServer() {
+    if (DEMO || !window.RTRW_SUPABASE || !window.RTRW_SUPABASE.aktif()) return Promise.resolve(false);
+    var s = sesi(); if (!s || !s.token || !s.wilayah_id) return Promise.resolve(false);
+    return window.RTRW_SUPABASE.bacaPotret(s.token, s.wilayah_id).then(function (hasil) {
+      if (!hasil) return false;
+      var versi = Number(hasil.versi) || 0;
+      /* Server masih kosong (versi 0) tetapi perangkat ini berisi:
+         JANGAN terapkan potret kosong — data lokal bendahara hilang.
+         Tahan serverAktif supaya simpan() tidak menulis potret kosong
+         ke server, dan arahkan ke tombol Pindahkan di Pengaturan. */
+      if (versi === 0 && potretKosong(hasil.data) && lokalBerisi()) {
+        serverAktif = false;
+        toast('Data di server masih kosong. Data perangkat ini belum dipindahkan — pakai tombol Pindahkan data perangkat ini ke server di Pengaturan.', 'bahaya');
+        return false;
+      }
+      versiServer = versi;
+      wilayahServer = s.wilayah_id;
+      if (!terapkanPotret(hasil.data, versi)) { serverAktif = false; return false; }
+      serverAktif = true;
+      simpanLokalSaja();
+      return true;
+    }).catch(function (x) { console.warn('[fase2] baca potret gagal: ' + (x && x.message || x)); return false; });
+  }
+  function simpanLokalSaja() {
+    try { localStorage.setItem(KUNCI, JSON.stringify(D)); } catch (x) {}
+  }
+  function simpanPotretServer() {
+    if (!serverAktif || DEMO || !window.RTRW_SUPABASE) return;
+    if (simpanServerTimer) clearTimeout(simpanServerTimer);
+    simpanServerTimer = setTimeout(function () {
+      if (simpanServerJalan) { simpanPotretServer(); return; }
+      var s = sesi(); if (!s || !s.token || s.wilayah_id !== wilayahServer) return;
+      simpanServerJalan = true;
+      window.RTRW_SUPABASE.simpanPotret(s.token, wilayahServer, potretDariD(), versiServer).then(function (versiBaru) {
+        versiServer = Number(versiBaru) || versiServer;
+        simpanServerJalan = false;
+      }).catch(function (x) {
+        simpanServerJalan = false;
+        if (/data berubah di perangkat lain/i.test(String(x && x.message || x))) {
+          toast('Data berubah di perangkat lain. Data terbaru dimuat ulang dari server.', 'bahaya');
+          muatPotretServer().then(function () { render(); });
+        } else console.warn('[fase2] simpan potret gagal: ' + (x && x.message || x));
+      });
+    }, 600);
+  }
+  function wilayahPublikId() {
+    var w = (typeof wilayahPublikSinkron === 'function') ? wilayahPublikSinkron() : null;
+    return (w && w.id) || '';
+  }
+  function muatPublikServer() {
+    if (DEMO || !window.RTRW_SUPABASE || !window.RTRW_SUPABASE.aktif()) return Promise.resolve(false);
+    var id = wilayahPublikId(); if (!id) return Promise.resolve(false);
+    return window.RTRW_SUPABASE.bacaPublik(id).then(function (hasil) {
+      if (!hasil) return false;
+      /* Array kosong dari server tidak menimpa data lokal (server
+         wilayah ini mungkin belum terisi) — sama seperti telpPenting. */
+      if (hasil.info && hasil.info.length) D.info = hasil.info;
+      if (hasil.usaha && hasil.usaha.length) D.usaha = hasil.usaha;
+      if (hasil.telpPenting && hasil.telpPenting.length) D.telpPenting = hasil.telpPenting;
+      if (hasil.pengaturan) D.pengaturan = Object.assign({}, D.pengaturan, hasil.pengaturan);
+      simpanLokalSaja();
+      return true;
+    }).catch(function (x) { console.warn('[fase2] baca publik gagal: ' + (x && x.message || x)); return false; });
+  }
+  function kunciMigrasiLokal(wilayahId) {
+    var kunci = 'website-rt-migrasi-' + wilayahId;
+    var ada = '';
+    try { ada = localStorage.getItem(kunci) || ''; } catch (x) {}
+    if (!ada) { ada = 'lokal-v1-' + wilayahId + '-' + Date.now().toString(36); try { localStorage.setItem(kunci, ada); } catch (x) {} }
+    return ada;
+  }
+  function migrasiLokalKeServer() {
+    var s = sesi();
+    if (!s || !s.token || !s.wilayah_id || !window.RTRW_SUPABASE) { toast('Masuk panel dulu untuk memindahkan data', 'bahaya'); return; }
+    window.RTRW_SUPABASE.migrasiLokal(s.token, s.wilayah_id, potretDariD(), kunciMigrasiLokal(s.wilayah_id)).then(function (hasil) {
+      if (hasil && hasil.status === 'sudah') { toast('Data perangkat ini sudah pernah dipindahkan. Tidak ada data dobel.'); serverAktif = true; muatPotretServer().then(function () { render(); }); return; }
+      toast('Data perangkat ini sudah pindah ke server');
+      muatPotretServer().then(function () { render(); });
+    }).catch(function (x) { toast('Pindah data gagal: ' + (x && x.message || x), 'bahaya'); });
+  }
+  function petakanPendaftaranServer(r) {
+    return { id: r.id, jenisPendaftaran: r.jenis_pendaftaran, usahaId: r.usaha_id || '', nama: r.nama, pemilik: r.pemilik, waPendaftar: r.wa_pendaftar, wa: r.wa, jenis: r.jenis, alamat: r.alamat, jam: r.jam || '', ket: r.ket || '', link: r.link || '', status: r.status, kode: r.kode || '', dibuat: r.dibuat || '', dariServer: true };
+  }
+  function muatPendaftaranServer() {
+    if (!serverAktif || !window.RTRW_SUPABASE) return Promise.resolve(false);
+    var s = sesi(); if (!s || !s.token || !s.wilayah_id) return Promise.resolve(false);
+    return window.RTRW_SUPABASE.daftarPendaftaranUsaha(s.token, s.wilayah_id).then(function (rows) {
+      D.pendaftaranUsaha = (rows || []).map(petakanPendaftaranServer);
+      gambarPendaftaranPanel();
+      return true;
+    }).catch(function (x) { console.warn('[fase2] daftar pendaftaran gagal: ' + (x && x.message || x)); return false; });
   }
   function cariKK(id) { return D.kk.filter(function (k) { return k.id === id; })[0]; }
   function jiwaTotal() { return D.kk.reduce(function (s, k) { return s + k.anggota.length; }, 0); }
@@ -599,6 +759,10 @@
       var mulaiLama = bulanMulaiLamaDariD(d, kk, dasar);
       var pra = mulaiLama < dasar ? daftarBulanV7(mulaiLama, geserBulan(dasar, -1)) : [];
       if (!pra.length) return;
+      /* Idempoten: KK yang sudah pernah dikonversi (keterangan migrasi
+         terpasang) tidak ditambah hutang lamanya lagi, walau
+         versiKeuangan hilang di perjalanan (mis. potret lama). */
+      if (kk.hutangAwalKet === 'Tunggakan awal (migrasi dari isian bulan)') return;
       var nominalTotal = pra.reduce(function (s, b) { return s + nominalDariD(d, b); }, 0);
       var praSet = {};
       pra.forEach(function (b) { praSet[b] = true; });
@@ -2786,6 +2950,9 @@
   var usahaKlikTerpasang = false;
   HAL.usahaPasca = function () {
     gambarPendaftaranPanel();
+    /* Fase 2: 3 daftar pendaftaran dari server wilayah sesi (fallback
+       lokal bila offline/demo — gambarPendaftaranPanel di atas). */
+    muatPendaftaranServer();
     gambarUsahaPanel();
     $('#cariUsahaPanel').addEventListener('input', function () { saringUsahaPanel.q = this.value; gambarUsahaPanel(); });
     $('[data-usaha-baru]').addEventListener('click', function () { formUsaha(); });
@@ -2800,13 +2967,21 @@
     var su = ev.target.closest('[data-setujui-usaha]'), tu = ev.target.closest('[data-tolak-usaha]'), sl = ev.target.closest('[data-setujui-link]'), tl = ev.target.closest('[data-tolak-link]');
     var cariP = function (el, kunci) { return el ? (D.pendaftaranUsaha || []).filter(function (x) { return x.id === el.dataset[kunci]; })[0] : null; };
     var ps = cariP(su, 'setujuiUsaha');
-    if (ps) { konfirmasi('Setujui usaha "' + ps.nama + '"?', 'Usaha ini akan tampil di daftar usaha publik.', 'Setujui', function () { D.usaha.push({ id: idBaru('us'), nama: ps.nama, pemilik: ps.pemilik, jenis: ps.jenis, wa: ps.wa, alamat: ps.alamat, jam: ps.jam || '', ket: ps.ket || '', link: ps.link || '', aktif: true, dibuat: hariIni() }); ps.status = 'disetujui'; simpan(); sinkronPublik('usaha'); catatLog('setujui_usaha', 'Setujui pendaftaran usaha: ' + ps.nama + ' (' + ps.pemilik + ')'); render(); toast('Usaha disetujui dan tampil di publik'); }, true); return; }
+    if (ps) { konfirmasi('Setujui usaha "' + ps.nama + '"?', 'Usaha ini akan tampil di daftar usaha publik.', 'Setujui', function () {
+      if (ps.dariServer && window.RTRW_SUPABASE) { window.RTRW_SUPABASE.setujuiPendaftaranUsaha(tokenSesi(), ps.id).then(function () { catatLog('setujui_usaha', 'Setujui pendaftaran usaha: ' + ps.nama); return muatPotretServer(); }).then(function () { return muatPendaftaranServer(); }).then(function () { render(); toast('Usaha disetujui dan tampil di publik'); }).catch(function (x) { toast('Setujui gagal: ' + (x && x.message || x), 'bahaya'); }); return; }
+      D.usaha.push({ id: idBaru('us'), nama: ps.nama, pemilik: ps.pemilik, jenis: ps.jenis, wa: ps.wa, alamat: ps.alamat, jam: ps.jam || '', ket: ps.ket || '', link: ps.link || '', aktif: true, dibuat: hariIni() }); ps.status = 'disetujui'; simpan(); sinkronPublik('usaha'); catatLog('setujui_usaha', 'Setujui pendaftaran usaha: ' + ps.nama + ' (' + ps.pemilik + ')'); render(); toast('Usaha disetujui dan tampil di publik'); }, true); return; }
     var pt = cariP(tu, 'tolakUsaha');
-    if (pt) { konfirmasi('Tolak pendaftaran "' + pt.nama + '"?', 'Usaha ini tidak akan tampil di daftar usaha publik.', 'Tolak', function () { pt.status = 'ditolak'; simpan(); catatLog('tolak_usaha', 'Tolak pendaftaran usaha: ' + pt.nama + ' (' + pt.pemilik + ')'); render(); toast('Pendaftaran usaha ditolak'); }); return; }
+    if (pt) { konfirmasi('Tolak pendaftaran "' + pt.nama + '"?', 'Usaha ini tidak akan tampil di daftar usaha publik.', 'Tolak', function () {
+      if (pt.dariServer && window.RTRW_SUPABASE) { window.RTRW_SUPABASE.tolakPendaftaranUsaha(tokenSesi(), pt.id).then(function () { catatLog('tolak_usaha', 'Tolak pendaftaran usaha: ' + pt.nama); return muatPendaftaranServer(); }).then(function () { render(); toast('Pendaftaran usaha ditolak'); }).catch(function (x) { toast('Tolak gagal: ' + (x && x.message || x), 'bahaya'); }); return; }
+      pt.status = 'ditolak'; simpan(); catatLog('tolak_usaha', 'Tolak pendaftaran usaha: ' + pt.nama + ' (' + pt.pemilik + ')'); render(); toast('Pendaftaran usaha ditolak'); }); return; }
     var pl = cariP(sl, 'setujuiLink');
-    if (pl) { konfirmasi('Setujui link untuk "' + pl.nama + '"?', 'Link ' + pl.link + ' akan tampil sebagai tombol menu di kartu usaha.', 'Setujui', function () { var ux = (D.usaha || []).filter(function (x) { return x.id === pl.usahaId; })[0]; if (!ux) { toast('Usaha tidak ditemukan lagi', 'bahaya'); return; } ux.link = pl.link; pl.status = 'disetujui'; simpan(); sinkronPublik('usaha'); catatLog('setujui_link_usaha', 'Setujui tambah link usaha: ' + pl.nama); render(); toast('Link usaha terpasang'); }, true); return; }
+    if (pl) { konfirmasi('Setujui link untuk "' + pl.nama + '"?', 'Link ' + pl.link + ' akan tampil sebagai tombol menu di kartu usaha.', 'Setujui', function () {
+      if (pl.dariServer && window.RTRW_SUPABASE) { window.RTRW_SUPABASE.setujuiPendaftaranUsaha(tokenSesi(), pl.id).then(function () { catatLog('setujui_link_usaha', 'Setujui tambah link usaha: ' + pl.nama); return muatPotretServer(); }).then(function () { return muatPendaftaranServer(); }).then(function () { render(); toast('Link usaha terpasang'); }).catch(function (x) { toast('Setujui link gagal: ' + (x && x.message || x), 'bahaya'); }); return; }
+      var ux = (D.usaha || []).filter(function (x) { return x.id === pl.usahaId; })[0]; if (!ux) { toast('Usaha tidak ditemukan lagi', 'bahaya'); return; } ux.link = pl.link; pl.status = 'disetujui'; simpan(); sinkronPublik('usaha'); catatLog('setujui_link_usaha', 'Setujui tambah link usaha: ' + pl.nama); render(); toast('Link usaha terpasang'); }, true); return; }
     var pl2 = cariP(tl, 'tolakLink');
-    if (pl2) { konfirmasi('Tolak permintaan link "' + pl2.nama + '"?', 'Link ini tidak akan dipasang ke kartu usaha.', 'Tolak', function () { pl2.status = 'ditolak'; simpan(); catatLog('tolak_link_usaha', 'Tolak tambah link usaha: ' + pl2.nama); render(); toast('Permintaan link ditolak'); }); return; }
+    if (pl2) { konfirmasi('Tolak permintaan link "' + pl2.nama + '"?', 'Link ini tidak akan dipasang ke kartu usaha.', 'Tolak', function () {
+      if (pl2.dariServer && window.RTRW_SUPABASE) { window.RTRW_SUPABASE.tolakPendaftaranUsaha(tokenSesi(), pl2.id).then(function () { catatLog('tolak_link_usaha', 'Tolak tambah link usaha: ' + pl2.nama); return muatPendaftaranServer(); }).then(function () { render(); toast('Permintaan link ditolak'); }).catch(function (x) { toast('Tolak link gagal: ' + (x && x.message || x), 'bahaya'); }); return; }
+      pl2.status = 'ditolak'; simpan(); catatLog('tolak_link_usaha', 'Tolak tambah link usaha: ' + pl2.nama); render(); toast('Permintaan link ditolak'); }); return; }
     var u = ev.target.closest('[data-ubah-usaha]'), h = ev.target.closest('[data-hapus-usaha]');
     if (u) { formUsaha((D.usaha || []).filter(function (x) { return x.id === u.dataset.ubahUsaha; })[0]); return; }
     if (h) {
@@ -3004,7 +3179,8 @@
       '<button class="btn" id="cadangan">' + ik('unduh') + 'Unduh cadangan JSON</button><label class="btn btn-garis" for="impJson" style="margin:0">' + ik('unggah') + 'Pulihkan JSON</label><input type="file" id="impJson" accept=".json,application/json" class="sr"></div>' +
       '<div class="baris-aksi" style="margin-bottom:10px"><button class="btn btn-garis btn-kecil" data-csv="warga">CSV warga</button><button class="btn btn-garis btn-kecil" data-csv="kas">CSV kas</button><button class="btn btn-garis btn-kecil" data-csv="iuran">CSV iuran</button>' +
       '<label class="btn btn-garis btn-kecil" for="impWarga" style="margin:0">Impor CSV warga</label><input type="file" id="impWarga" accept=".csv,text/csv" class="sr"><label class="btn btn-garis btn-kecil" for="impKas" style="margin:0">Impor CSV kas</label><input type="file" id="impKas" accept=".csv,text/csv" class="sr"></div>' +
-      '<div class="baris-aksi"><button class="btn btn-garis btn-kecil" id="isiContoh">Muat data contoh</button><button class="btn btn-hapus btn-kecil" id="kosongkan">Kosongkan semua data</button></div></section></div></div>';
+      '<div class="baris-aksi"><button class="btn btn-garis btn-kecil" id="isiContoh">Muat data contoh</button><button class="btn btn-hapus btn-kecil" id="kosongkan">Kosongkan semua data</button></div>' +
+      '<div class="baris-aksi" style="margin-top:10px"><button class="btn btn-garis btn-kecil" id="pindahServer">Pindahkan data perangkat ini ke server</button></div><p style="color:var(--redup);font-size:13px;margin:8px 0 0">Sekali jalan untuk data lama di perangkat ini. Sesudah pindah, data wilayah sama di semua perangkat pengurus wilayah ini.</p></section></div></div>';
   };
   function css(v) { return getComputedStyle(document.documentElement).getPropertyValue(v).trim(); }
   function hex(c) { if (/^#[0-9a-f]{6}$/i.test(c)) return c; var x = document.createElement('canvas').getContext('2d'); x.fillStyle = c; return x.fillStyle; }
@@ -3265,6 +3441,12 @@
     $('#impWarga').addEventListener('change', function () { bacaBerkas(this, function (teks) { konfirmasi('Impor CSV warga?', PERINGATAN_IMPOR, 'Impor warga', function () { imporWarga(teks); }, true); }); });
     $('#impKas').addEventListener('change', function () { bacaBerkas(this, function (teks) { konfirmasi('Impor CSV kas?', PERINGATAN_IMPOR, 'Impor kas', function () { imporKas(teks); }, true); }); });
     $('#isiContoh').addEventListener('click', function () { konfirmasi('Muat data contoh?', 'Semua data sekarang diganti data contoh RT 07/RW 13. Unduh cadangan dulu kalau perlu.', 'Muat contoh', function () { D = migrasi(window.buatDataContoh()); simpan(); render(); toast('Data contoh dimuat'); }); });
+    /* Fase 2 (PRD-v12 26H): pindah data lokal lama ke server sekali
+       jalan. Peringatan anti-dobel sama seperti impor file lama;
+       kunci migrasi stabil per wilayah+perangkat dibuat di
+       kunciMigrasiLokal(), server menolak dobel dengan status sudah. */
+    var btnPindah = $('#pindahServer');
+    if (btnPindah) btnPindah.addEventListener('click', function () { konfirmasi('Pindahkan data ke server?', PERINGATAN_IMPOR + ' Data perangkat ini dipindah sekali saja; menekan lagi tidak membuat data dobel.', 'Pindahkan', function () { migrasiLokalKeServer(); }, true); });
     $('#kosongkan').addEventListener('click', function () {
       konfirmasi('Kosongkan semua data?', 'Data warga, iuran, kas, info, dan surat dihapus dari perangkat ini. ' + (jenisWilayahSesi() === 'rw' ? 'Identitas RW' : 'Identitas RT') + ' tetap. Tindakan ini tidak bisa dibatalkan.', 'Kosongkan', function () {
         D = migrasi({ pengaturan: D.pengaturan, pengurus: D.pengurus }); simpan(); render(); toast('Semua data dikosongkan');
@@ -3395,17 +3577,33 @@
       ev.preventDefault();
       var pesan = $('#pesanKode' + prefix), wadah = $('#ringkasanKode' + prefix);
       var wa = waNomor(f.waPendaftar.value), kode = f.kode.value.trim();
-      var p = (D.pendaftaranUsaha || []).filter(function (x) { return x.jenisPendaftaran === jenisPendaftaran && x.status === 'menunggu_kode' && waNomor(x.waPendaftar) === wa; })[0];
-      if (!p) { pesan.textContent = 'Pendaftaran dengan nomor WhatsApp itu tidak ditemukan. Periksa lagi nomornya, atau isi formulir pendaftaran dulu.'; wadah.innerHTML = ''; return; }
-      if (String(p.kode) !== kode) { pesan.textContent = 'Kode tidak cocok. Periksa lagi kode dari pengurus, lalu coba lagi.'; wadah.innerHTML = ''; return; }
-      pesan.textContent = '';
-      wadah.innerHTML = '<p style="color:var(--redup);margin:0 0 12px">Kode benar. Ini ringkasan yang sudah Anda isi:</p>' + ringkasanPendaftaranUsaha(p) +
-        '<div class="baris-aksi" style="margin-top:12px"><button class="btn" type="button" id="btnVerif' + prefix + '">' + ik('cek') + 'Kirim untuk Diverifikasi</button></div>';
-      $('#btnVerif' + prefix).addEventListener('click', function () {
-        p.status = 'menunggu_persetujuan'; simpan();
-        wadah.innerHTML = '<p style="margin:0"><b>Terkirim.</b> Pengurus akan memeriksa pendaftaran Anda. Usaha tampil di daftar sesudah pengurus menyetujui.</p>';
-        toast('Terkirim untuk diverifikasi pengurus');
-      });
+      var tampilRingkasan = function (p, kirimServer) {
+        pesan.textContent = '';
+        wadah.innerHTML = '<p style="color:var(--redup);margin:0 0 12px">Kode benar. Ini ringkasan yang sudah Anda isi:</p>' + ringkasanPendaftaranUsaha(p) +
+          '<div class="baris-aksi" style="margin-top:12px"><button class="btn" type="button" id="btnVerif' + prefix + '">' + ik('cek') + 'Kirim untuk Diverifikasi</button></div>';
+        $('#btnVerif' + prefix).addEventListener('click', function () {
+          var selesai = function () { wadah.innerHTML = '<p style="margin:0"><b>Terkirim.</b> Pengurus akan memeriksa pendaftaran Anda. Usaha tampil di daftar sesudah pengurus menyetujui.</p>'; toast('Terkirim untuk diverifikasi pengurus'); };
+          if (kirimServer) { window.RTRW_SUPABASE.kirimVerifikasiUsaha(p.id, wa, kode).then(function (ok) { if (ok) selesai(); else { pesan.textContent = 'Kode tidak cocok. Periksa lagi kode dari pengurus, lalu coba lagi.'; } }).catch(function () { pesan.textContent = 'Gagal mengirim ke server. Periksa koneksi internet, lalu coba lagi.'; }); return; }
+          p.status = 'menunggu_persetujuan'; simpan(); selesai();
+        });
+      };
+      /* Fase 2: cocok kode di server dulu (kode tidak pernah ada di
+         perangkat warga). Server tidak tersedia/kosong -> jalur lokal. */
+      var wid = wilayahPublikId();
+      if (!DEMO && wid && window.RTRW_SUPABASE && window.RTRW_SUPABASE.aktif()) {
+        window.RTRW_SUPABASE.cocokKodeUsaha(wid, wa, kode).then(function (ringkas) {
+          if (ringkas) { tampilRingkasan({ id: ringkas.id, jenisPendaftaran: ringkas.jenisPendaftaran || jenisPendaftaran, nama: ringkas.nama, pemilik: ringkas.pemilik, jenis: ringkas.jenis, wa: ringkas.wa, alamat: ringkas.alamat, jam: ringkas.jam || '', ket: ringkas.ket || '', link: ringkas.link || '' }, true); return; }
+          pesan.textContent = 'Kode tidak cocok atau pendaftaran tidak ditemukan. Periksa lagi nomor WhatsApp dan kode dari pengurus, lalu coba lagi.'; wadah.innerHTML = '';
+        }).catch(function () { cocokLokal(); });
+        return;
+      }
+      cocokLokal();
+      function cocokLokal() {
+        var p = (D.pendaftaranUsaha || []).filter(function (x) { return x.jenisPendaftaran === jenisPendaftaran && x.status === 'menunggu_kode' && waNomor(x.waPendaftar) === wa; })[0];
+        if (!p) { pesan.textContent = 'Pendaftaran dengan nomor WhatsApp itu tidak ditemukan. Periksa lagi nomornya, atau isi formulir pendaftaran dulu.'; wadah.innerHTML = ''; return; }
+        if (String(p.kode) !== kode) { pesan.textContent = 'Kode tidak cocok. Periksa lagi kode dari pengurus, lalu coba lagi.'; wadah.innerHTML = ''; return; }
+        tampilRingkasan(p, false);
+      }
     });
   }
   function wadahFormUsaha(judul, sub, isiHtml) {
@@ -3435,10 +3633,18 @@
       ev.preventDefault(); var f = ev.target, pesan = $('#pesanDaftarUsaha');
       var kurang = !f.nama.value.trim() ? f.nama : !f.pemilik.value.trim() ? f.pemilik : !waNomor(f.waPendaftar.value) ? f.waPendaftar : !waNomor(f.wa.value) ? f.wa : !f.alamat.value.trim() ? f.alamat : null;
       if (kurang) { kurang.focus(); pesan.textContent = 'Nama usaha, nama pemilik, kedua nomor WhatsApp, dan alamat wajib diisi.'; return; }
-      D.pendaftaranUsaha.push({ id: idBaru('pu'), jenisPendaftaran: 'usaha_baru', nama: f.nama.value.trim(), pemilik: f.pemilik.value.trim(), waPendaftar: waNomor(f.waPendaftar.value), wa: waNomor(f.wa.value), jenis: f.jenis.value, alamat: f.alamat.value.trim(), jam: f.jam.value.trim(), ket: f.ket.value.trim(), link: linkBersih(f.link.value), status: 'menunggu_kode', kode: kodeUsahaBaru(), dibuat: hariIni() });
+      var isianBaru = { jenisPendaftaran: 'usaha_baru', nama: f.nama.value.trim(), pemilik: f.pemilik.value.trim(), waPendaftar: waNomor(f.waPendaftar.value), wa: waNomor(f.wa.value), jenis: f.jenis.value, alamat: f.alamat.value.trim(), jam: f.jam.value.trim(), ket: f.ket.value.trim(), link: linkBersih(f.link.value) };
+      var selesaiDaftar = function () { $('#wadahFormDaftarUsaha').innerHTML = '<p style="margin:0"><b>Pendaftaran tersimpan.</b> Pengurus akan mengirim kode 6 digit ke nomor WhatsApp pendaftar Anda. Sesudah menerima kode, isi bagian <b>Sudah Terima Kode?</b> di bawah ini. Usaha Anda tampil di daftar sesudah pengurus menyetujui.</p>'; toast('Pendaftaran tersimpan, menunggu kode dari pengurus'); };
+      /* Fase 2: daftar ke server wilayah publik (kode dibuat server);
+         gagal/offline -> simpan lokal seperti sebelumnya. */
+      var widBaru = wilayahPublikId();
+      if (!DEMO && widBaru && window.RTRW_SUPABASE && window.RTRW_SUPABASE.aktif()) {
+        window.RTRW_SUPABASE.daftarUsahaPublik({ p_wilayah_id: widBaru, p_jenis_pendaftaran: 'usaha_baru', p_usaha_id: null, p_nama: isianBaru.nama, p_pemilik: isianBaru.pemilik, p_wa_pendaftar: isianBaru.waPendaftar, p_wa: isianBaru.wa, p_jenis: isianBaru.jenis, p_alamat: isianBaru.alamat, p_jam: isianBaru.jam || null, p_ket: isianBaru.ket, p_link: isianBaru.link }).then(function () { selesaiDaftar(); }).catch(function () { D.pendaftaranUsaha.push(Object.assign({ id: idBaru('pu'), status: 'menunggu_kode', kode: kodeUsahaBaru(), dibuat: hariIni() }, isianBaru)); simpan(); selesaiDaftar(); });
+        return;
+      }
+      D.pendaftaranUsaha.push(Object.assign({ id: idBaru('pu'), status: 'menunggu_kode', kode: kodeUsahaBaru(), dibuat: hariIni() }, isianBaru));
       simpan();
-      $('#wadahFormDaftarUsaha').innerHTML = '<p style="margin:0"><b>Pendaftaran tersimpan.</b> Pengurus akan mengirim kode 6 digit ke nomor WhatsApp pendaftar Anda. Sesudah menerima kode, isi bagian <b>Sudah Terima Kode?</b> di bawah ini. Usaha Anda tampil di daftar sesudah pengurus menyetujui.</p>';
-      toast('Pendaftaran tersimpan, menunggu kode dari pengurus');
+      selesaiDaftar();
     });
   };
   HALPUB['tambah-link-usaha'] = function () {
@@ -3459,10 +3665,15 @@
       if (!nama || !wa || !link) { (!nama ? f.nama : !wa ? f.waPendaftar : f.link).focus(); pesan.textContent = 'Nama usaha, nomor WhatsApp pendaftar, dan link web wajib diisi.'; return; }
       var u = (D.usaha || []).filter(function (x) { return x.aktif && String(x.nama || '').trim().toLowerCase() === nama.toLowerCase(); })[0];
       if (!u) { pesan.textContent = 'Usaha dengan nama itu tidak ditemukan di daftar usaha. Periksa lagi ejaan namanya, atau daftarkan usaha dulu lewat tombol Daftarkan Usaha.'; return; }
+      var selesaiLink = function () { $('#wadahFormTambahLink').innerHTML = '<p style="margin:0"><b>Permintaan tersimpan.</b> Pengurus akan mengirim kode 6 digit ke nomor WhatsApp pendaftar Anda. Sesudah menerima kode, isi bagian <b>Sudah Terima Kode?</b> di bawah ini. Link tampil di kartu usaha sesudah pengurus menyetujui.</p>'; toast('Permintaan tersimpan, menunggu kode dari pengurus'); };
+      var widLink = wilayahPublikId();
+      if (!DEMO && widLink && window.RTRW_SUPABASE && window.RTRW_SUPABASE.aktif()) {
+        window.RTRW_SUPABASE.daftarUsahaPublik({ p_wilayah_id: widLink, p_jenis_pendaftaran: 'tambah_link', p_usaha_id: u.id, p_nama: u.nama, p_pemilik: u.pemilik, p_wa_pendaftar: wa, p_wa: u.wa, p_jenis: u.jenis, p_alamat: u.alamat, p_jam: u.jam || null, p_ket: '', p_link: link }).then(function () { selesaiLink(); }).catch(function () { D.pendaftaranUsaha.push({ id: idBaru('pu'), jenisPendaftaran: 'tambah_link', usahaId: u.id, nama: u.nama, pemilik: u.pemilik, waPendaftar: wa, wa: u.wa, jenis: u.jenis, alamat: u.alamat, jam: u.jam || '', ket: '', link: link, status: 'menunggu_kode', kode: kodeUsahaBaru(), dibuat: hariIni() }); simpan(); selesaiLink(); });
+        return;
+      }
       D.pendaftaranUsaha.push({ id: idBaru('pu'), jenisPendaftaran: 'tambah_link', usahaId: u.id, nama: u.nama, pemilik: u.pemilik, waPendaftar: wa, wa: u.wa, jenis: u.jenis, alamat: u.alamat, jam: u.jam || '', ket: '', link: link, status: 'menunggu_kode', kode: kodeUsahaBaru(), dibuat: hariIni() });
       simpan();
-      $('#wadahFormTambahLink').innerHTML = '<p style="margin:0"><b>Permintaan tersimpan.</b> Pengurus akan mengirim kode 6 digit ke nomor WhatsApp pendaftar Anda. Sesudah menerima kode, isi bagian <b>Sudah Terima Kode?</b> di bawah ini. Link tampil di kartu usaha sesudah pengurus menyetujui.</p>';
-      toast('Permintaan tersimpan, menunggu kode dari pengurus');
+      selesaiLink();
     });
   };
 
@@ -3578,6 +3789,11 @@
       catatLog('masuk', 'Masuk panel');
       toast('Selamat datang, ' + p.nama);
       location.hash = '#/panel/ringkas';
+      /* Fase 2: login segar langsung memuat potret server supaya edit
+         panel tersimpan ke server dan tidak hilang tertimpa saat
+         halaman dimuat ulang. Potret kosong tidak menimpa lokal
+         (penjaga di muatPotretServer). */
+      muatPotretServer().then(function (ok) { if (ok) render(); });
     };
     f.addEventListener('submit', function (ev) {
       ev.preventDefault();
@@ -5405,10 +5621,26 @@
      cloud punya baris, pakai data cloud (menimpa data contoh lokal); bila
      cloud kosong, coba kirim data lokal sebagai seed; bila gagal/offline,
      pakai data lokal seperti sekarang. */
-  if (!DEMO && window.RTRW_SUPABASE) window.RTRW_SUPABASE.muatAwal(
-    { info: D.info, usaha: D.usaha, telpPenting: D.telpPenting },
-    function (kunciLokal, baris) { D[kunciLokal] = baris; simpan(); render(); }
-  );
+  if (!DEMO && window.RTRW_SUPABASE) {
+    /* Fase 2: sesi bertoken -> potret wilayah dari server; tanpa sesi
+       -> data publik wilayah dari server. Gagal/offline -> jalur lama
+       muatAwal tabel publik + data lokal seperti sekarang. */
+    var mulaiFase2 = function () {
+      if (sesi() && tokenSesi()) return muatPotretServer().then(function (ok) { if (ok) render(); return ok; });
+      return muatWilayah().then(function () { return muatPublikServer(); }).then(function (ok) { if (ok) render(); return ok; }).catch(function () { return false; });
+    };
+    mulaiFase2().then(function (ok) {
+      /* Fallback muatAwal hanya bila wilayah publik diketahui, dan
+         baca tabelnya disaring wilayah_id — data wilayah lain tidak
+         boleh masuk. Tanpa wilayah, fallback dimatikan. */
+      var widFallback = wilayahPublikId();
+      if (!ok && widFallback) window.RTRW_SUPABASE.muatAwal(
+        { info: D.info, usaha: D.usaha, telpPenting: D.telpPenting },
+        function (kunciLokal, baris) { D[kunciLokal] = baris; simpanLokalSaja(); render(); },
+        widFallback
+      );
+    });
+  }
   terapkan(Object.assign({ nama: TEMA.nama }, tampilan));
   $('#btnMode').addEventListener('click', function () {
     var jadi = document.documentElement.getAttribute('data-mode') === 'gelap' ? 'terang' : 'gelap';
