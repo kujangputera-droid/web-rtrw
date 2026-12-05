@@ -978,14 +978,29 @@
      localStorage. Diterbitkan verifikasi_pin (64 hex, 8 jam), dikirim
      sebagai p_token pertama di semua RPC admin. */
   function tokenSesi() { var s = sesi(); return (s && s.token) || ''; }
-  /* Sesi habis / token ditolak: bersihkan sesi lalu lempar ke halaman masuk. */
+  /* Tujuan sesudah sesi habis / gerbang panel (perbaikan v13): Superadmin
+     ke pintu Super; pengurus ke halaman masuk terkunci slug wilayah
+     sesinya (slug dari daftarWilayah bila termuat, fallback wilayah_id
+     karena halaman masuk cocokkan slug ATAU id) supaya pengurus sah bisa
+     masuk lagi tanpa ketik alamat; tanpa wilayah jelas ke petunjuk. */
+  function tujuanMasukDariSesi(s) {
+    if (!s) return '#/masuk';
+    if (s.peran === 'superadmin') return '#/masuk-superadmin';
+    if (!s.wilayah_id) return '#/masuk';
+    var w = cariWilayah(s.wilayah_id);
+    return '#/masuk?slug=' + encodeURIComponent(w ? (w.slug || w.id) : s.wilayah_id);
+  }
+  /* Sesi habis / token ditolak: ambil tujuan dari sesi lama SEBELUM sesi
+     dibersihkan, lalu lempar ke tujuan itu. */
   function sesiHabis() {
-    if (sesi()) {
+    var sLama = sesi();
+    if (sLama) {
+      var tujuan = tujuanMasukDariSesi(sLama);
       tokenTervalidasiUntuk = '';
       simpanSesi(null); terbuka = false;
       try { sessionStorage.removeItem('website-rt-buka'); } catch (x) {}
       toast('Sesi habis, masuk lagi', 'bahaya');
-      if (location.hash !== '#/masuk') location.hash = '#/masuk'; else render();
+      if (location.hash !== tujuan) location.hash = tujuan; else render();
     }
   }
   /* Validasi token sekali per muat halaman DAN tiap kali nilainya berubah
@@ -1098,6 +1113,40 @@
     if (slug) t += ' · ' + slug;
     return t;
   }
+  /* Label pendek untuk select wilayah TERKUNCI (perbaikan v13): RT/RW +
+     kelurahan saja supaya muat di layar 320; label lengkap (kecamatan +
+     slug) ditampilkan sebagai teks kecil di bawah select terkunci. */
+  function labelWilayahPendek(w) {
+    if (!w) return '-';
+    return (w.jenis === 'rw' ? 'RW ' : 'RT ') + w.nomor + (w.kelurahan ? ' — Kel. ' + w.kelurahan : '');
+  }
+  /* Opsi dropdown KESATUAN (penajaman Masdan 5 Des 2026 08:53): dari
+     wilayah awal hasil slug, tentukan RW induk kesatuan (w0 RW -> dirinya;
+     w0 RT -> RW induknya bila ketemu), lalu opsi = RW itu + semua RT
+     dengan rw_induk_id sama, urut RW dulu lalu RT nomor naik. RT yatim
+     (RW induk tidak ketemu) hanya dirinya sendiri. Bukan semua wilayah
+     web, bukan hanya 1 wilayah bila kesatuan punya lebih dari 1. */
+  function opsiKesatuan(w0) {
+    if (!w0) return [];
+    var root = w0.jenis === 'rw' ? w0 : (w0.rw_induk_id ? cariWilayah(w0.rw_induk_id) : null);
+    if (!root) return [w0];
+    var rtList = (daftarWilayah || []).filter(function (x) { return x.jenis === 'rt' && x.rw_induk_id === root.id; })
+      .sort(function (a, b) { return (parseInt(a.nomor, 10) || 0) - (parseInt(b.nomor, 10) || 0); });
+    return [root].concat(rtList);
+  }
+  /* Isi select wilayah halaman auth dengan opsi kesatuan: pilihan awal
+     w0; lebih dari 1 opsi -> select enabled + pencarian select (select
+     hanya berisi kesatuan itu); 1 opsi -> disabled. Label pendek per
+     opsi; keterangan lengkap diperbarui handler 'change' tiap halaman. */
+  function isiSelectKesatuan(sel, w0) {
+    var opsi = opsiKesatuan(w0);
+    sel.innerHTML = opsi.map(function (w) {
+      return '<option value="' + e(w.id) + '"' + (w.id === w0.id ? ' selected' : '') + '>' + e(labelWilayahPendek(w)) + '</option>';
+    }).join('');
+    sel.value = w0.id;
+    sel.disabled = opsi.length <= 1;
+    if (opsi.length > 1) { pasangPencarianSelect(sel); catatOpsiPenuh(sel); }
+  }
   function cariWilayah(id) { return (daftarWilayah || []).filter(function (w) { return w.id === id; })[0]; }
   function opsiWilayah(pilih) {
     return '<option value="">— Pilih wilayah —</option>' + (daftarWilayah || []).map(function (w) {
@@ -1116,6 +1165,26 @@
     var h = location.hash || '';
     var m = h.match(/[?&](?:rw|slug)=([^&]+)/);
     if (m) { try { return decodeURIComponent(m[1]); } catch (x) { return m[1]; } }
+    return '';
+  }
+  /* Slug halaman sekarang untuk tombol Pengurus (perbaikan v13): query
+     ?slug=/?rw= atau segmen #/rw/<slug> halaman RW publik. Dipisah dari
+     slugPublikDariUrl supaya sumber data halaman publik/RW (wilayahPublik-
+     Sinkron, muat publik, perkenalan) tetap perilaku lama. */
+  function slugHalamanSekarang() {
+    var slug = slugPublikDariUrl();
+    if (slug) return slug;
+    var seg = (location.hash || '').replace(/^#\/?/, '').split('?')[0].split('/');
+    if (seg[0] === 'rw' && seg[1]) { try { return decodeURIComponent(seg[1]); } catch (x) { return seg[1]; } }
+    return '';
+  }
+  /* Slug untuk halaman auth (masuk / lupa-pin): slug halaman sekarang
+     (query atau segmen #/rw/) atau segmen #/masuk/<slug> / #/lupa-pin/<slug>. */
+  function slugAuthDariUrl() {
+    var slug = slugHalamanSekarang();
+    if (slug) return slug;
+    var seg = (location.hash || '').replace(/^#\/?/, '').split('?')[0].split('/');
+    if ((seg[0] === 'masuk' || seg[0] === 'lupa-pin') && seg[1]) { try { return decodeURIComponent(seg[1]); } catch (x) { return seg[1]; } }
     return '';
   }
   function wilayahPublikSinkron() {
@@ -1514,7 +1583,7 @@
        publik (bukan id internal); diterjemahkan ke id di halaman RW
        lewat RPC wilayah_dari_slug dengan fallback id lama. */
     if (bag[0] === 'rw') { var slugRw = bag[1] || ''; try { slugRw = decodeURIComponent(slugRw); } catch (x) {} return { hal: 'rw-publik', arg: slugRw }; }
-    if (bag[0] === 'masuk' || bag[0] === 'daftar-wilayah' || bag[0] === 'disclaimer' || bag[0] === 'lupa-pin' || bag[0] === 'daftar-usaha' || bag[0] === 'tambah-link-usaha') return { hal: bag[0] };
+    if (bag[0] === 'masuk' || bag[0] === 'masuk-superadmin' || bag[0] === 'daftar-wilayah' || bag[0] === 'disclaimer' || bag[0] === 'lupa-pin' || bag[0] === 'daftar-usaha' || bag[0] === 'tambah-link-usaha') return { hal: bag[0] };
     /* Halaman perkenalan (PRD v10 bab 22): alamat utama tanpa slug
        (hash kosong / #/) membuka perkenalan; slug wilayah di URL tetap
        membuka halaman publik wilayah; mode demo tetap halaman publik
@@ -1537,7 +1606,7 @@
     var s = sesi();
     /* Gerbang masuk: panel butuh sesi Supabase (PIN lama 1234 tidak berlaku
        lagi). Tanpa sesi, lempar ke halaman masuk baru, bukan modal PIN lama. */
-    if (panel && !DEMO && !s) { history.replaceState(null, '', '#/masuk'); render(); return; }
+    if (panel && !DEMO && !s) { history.replaceState(null, '', tujuanMasukDariSesi(s)); render(); return; }
     /* Token sesi dicek sekali per muat halaman: token palsu / kadaluarsa
        dilempar ke halaman masuk (cekToken -> sesiHabis). */
     if (panel && !DEMO && s) cekToken();
@@ -1569,7 +1638,7 @@
     /* PRD-v10 bab 24D: kepala halaman perkenalan umum ("Web RT/RW"),
        tanpa nama wilayah tertentu; halaman lain tetap nama wilayah/tema. */
     var merekNama = $('.merek [data-tema-nama]');
-    if (merekNama) merekNama.textContent = ['perkenalan', 'daftar-wilayah', 'masuk', 'disclaimer', 'lupa-pin'].indexOf(r.hal) >= 0 ? 'Web RT/RW' : namaUsaha();
+    if (merekNama) merekNama.textContent = ['perkenalan', 'daftar-wilayah', 'masuk', 'masuk-superadmin', 'disclaimer', 'lupa-pin'].indexOf(r.hal) >= 0 ? 'Web RT/RW' : namaUsaha();
     var bp = $('#btnPanel');
     bp.innerHTML = panel ? ik('keluar') + '<span>Keluar</span>' : ik('kunci') + '<span>Pengurus</span>';
     bp.setAttribute('aria-label', panel ? 'Keluar dari panel pengurus' : 'Masuk panel pengurus');
@@ -1588,7 +1657,7 @@
     var judul = namaUsaha();
     if (panel) judul = (cariMenu(r.hal) || { label: r.hal }).label + ' · ' + judul;
     else if (r.hal === 'usaha') judul = 'Usaha Warga · ' + judul;
-    else if (TITEL_PUBLIK[r.hal]) judul = TITEL_PUBLIK[r.hal] + ' · ' + (['perkenalan', 'daftar-wilayah', 'masuk', 'disclaimer', 'lupa-pin'].indexOf(r.hal) >= 0 ? 'Web RT/RW' : judul);
+    else if (TITEL_PUBLIK[r.hal]) judul = TITEL_PUBLIK[r.hal] + ' · ' + (['perkenalan', 'daftar-wilayah', 'masuk', 'masuk-superadmin', 'disclaimer', 'lupa-pin'].indexOf(r.hal) >= 0 ? 'Web RT/RW' : judul);
     document.title = judul;
   }
   function gambarNav(aktif) {
@@ -3460,7 +3529,7 @@
   };
 
   /* ========== 6b. Auth publik & Akun saya (PIN/akun Supabase) ========== */
-  var TITEL_PUBLIK = { perkenalan: 'Perkenalan web RT/RW', masuk: 'Masuk panel pengurus', 'daftar-wilayah': 'Daftarkan wilayah', disclaimer: 'Disclaimer', 'lupa-pin': 'Lupa PIN', 'rw-publik': 'Halaman RW', 'daftar-usaha': 'Daftarkan usaha', 'tambah-link-usaha': 'Tambahkan link web' };
+  var TITEL_PUBLIK = { perkenalan: 'Perkenalan web RT/RW', masuk: 'Masuk panel pengurus', 'masuk-superadmin': 'Masuk Superadmin', 'daftar-wilayah': 'Daftarkan wilayah', disclaimer: 'Disclaimer', 'lupa-pin': 'Lupa PIN', 'rw-publik': 'Halaman RW', 'daftar-usaha': 'Daftarkan usaha', 'tambah-link-usaha': 'Tambahkan link web' };
   var HALPUB = {};
   /* Pasca halaman publik (T6.1.4): hero digambar duluan dari cadangan
      lokal, lalu daftar wilayah dimuat dan hero ditambal dengan kolom
@@ -3690,88 +3759,92 @@
       (sub ? '<p style="color:var(--redup);margin:0 0 16px">' + sub + '</p>' : '') + isiHtml + '</div></div>';
   }
 
-  /* --- Masuk baru: tab peran (Superadmin / Pengurus RT-RW). Tab Pengurus:
-     wilayah -> nama -> PIN (verifikasi_pin). Tab Superadmin: nama (dari RPC
-     daftar_superadmin_aktif) -> PIN, tanpa pilih wilayah. PIN salah:
-     "PIN salah, coba lagi". PIN lama 1234 TIDAK berlaku lagi. --- */
+  /* --- Masuk pelanggan (PRD v13, keputusan Masdan 5 Des 2026 +
+     penajaman 08:53): pelanggan masuk dari halaman publik slug
+     wilayahnya sendiri. Halaman ini TANPA tab/tombol Superadmin dan
+     TANPA daftar wilayah di luar kesatuan slug itu: dropdown wilayah
+     hanya berisi RW/RT yang sudah mendaftar di dalam kesatuan slug
+     (opsiKesatuan). Tanpa slug, halaman ini hanya petunjuk. Pintu
+     Superadmin terpisah di #/masuk-superadmin, hanya untuk Masdan,
+     tanpa tombol rujukan di UI mana pun. --- */
+  function htmlPetunjukMasuk(judul, sub, kalimat) {
+    return kartuAuth(judul, sub,
+      '<p style="margin:0 0 12px">' + kalimat + '</p>' +
+      '<p style="color:var(--redup);margin:0 0 16px">Halaman ini tidak menampilkan daftar wilayah lain, supaya data tiap wilayah tetap terpisah.</p>' +
+      '<div class="baris-aksi"><a class="btn" href="#/">' + ik('kiri') + 'Ke halaman perkenalan</a><a class="btn btn-garis" href="#/daftar-wilayah">' + ik('tambah') + 'Daftarkan Wilayah</a></div>' +
+      '<p style="color:var(--redup);font-size:13px;margin:14px 0 0">Wilayah belum terdaftar? <a href="#/daftar-wilayah">Daftarkan wilayah RT/RW</a>.</p>');
+  }
+  /* Sesudah verifikasi_pin berhasil (dipakai masuk pelanggan dan masuk
+     Superadmin): simpan sesi, ke panel, muat potret server Fase 2
+     supaya edit panel tersimpan ke server. PIN lama 1234 tidak berlaku. */
+  function tanganiMasukSukses(rows, inputPin, galat) {
+    var p = (rows || [])[0];
+    if (!p) { galat.textContent = 'PIN salah, coba lagi.'; inputPin.value = ''; inputPin.focus(); return; }
+    terbuka = true;
+    try { sessionStorage.setItem('website-rt-buka', '1'); } catch (x) {}
+    /* verifikasi_pin mengembalikan token sesi (64 hex, 8 jam) — simpan
+       di sessionStorage bersama data sesi, JANGAN di localStorage. */
+    tokenTervalidasiUntuk = p.token || '';
+    simpanSesi({ id: p.id, nama: p.nama, jabatan: p.jabatan, peran: p.peran, wilayah_id: p.wilayah_id, pin_sementara: !!p.pin_sementara, token: p.token || '' });
+    catatLog('masuk', 'Masuk panel');
+    toast('Selamat datang, ' + p.nama);
+    location.hash = '#/panel/ringkas';
+    muatPotretServer().then(function (ok) { if (ok) render(); });
+  }
   HALPUB.masuk = function () {
-    return kartuAuth('Masuk panel pengurus', 'Pilih peran Anda, lalu masuk dengan PIN.',
-      '<div class="tab-peran" role="tablist"><button type="button" class="tab-peran-tombol" id="tabMasukPengurus" role="tab" aria-selected="true">Pengurus RT/RW</button><button type="button" class="tab-peran-tombol" id="tabMasukSuper" role="tab" aria-selected="false">Superadmin</button></div>' +
-      '<form id="fMasuk"><div id="panelPengurus" role="tabpanel"><div class="form-grid">' +
-      bid('mWilayah', 'Wilayah', '<select id="mWilayah" name="wilayah"><option value="">Memuat wilayah…</option></select>') +
-      bid('mNama', 'Nama pengurus', '<select id="mNama" name="nama" disabled><option value="">Pilih wilayah dulu</option></select>') + '</div>' +
-      bid('mPin', 'PIN (4–6 angka)', '<input id="mPin" name="pin" type="password" inputmode="numeric" maxlength="6" autocomplete="current-password">') + '</div>' +
-      '<div id="panelSuper" role="tabpanel" hidden><div class="form-grid">' +
-      bid('mNamaSuper', 'Nama Superadmin', '<select id="mNamaSuper" name="namaSuper"><option value="">Memuat…</option></select>') +
-      bid('mPinSuper', 'PIN (4–6 angka)', '<input id="mPinSuper" name="pinSuper" type="password" inputmode="numeric" maxlength="6" autocomplete="current-password">') + '</div></div>' +
+    var slug = slugAuthDariUrl();
+    if (!slug) return htmlPetunjukMasuk('Masuk panel pengurus', 'Pengurus masuk lewat halaman wilayahnya sendiri.', 'Buka halaman publik wilayah Anda (alamat slug wilayah Anda), lalu klik tombol <b>Pengurus</b> di halaman itu. Anda akan masuk ke halaman ini dengan wilayah Anda sudah terpilih.');
+    return kartuAuth('Masuk panel pengurus', 'Masuk dengan PIN pengurus wilayah Anda.',
+      '<form id="fMasuk"><div class="form-grid">' +
+      bid('mWilayah', 'Wilayah', '<select id="mWilayah" name="wilayah" disabled><option value="">Memuat wilayah…</option></select><small id="mWilayahKet"></small>') +
+      bid('mNama', 'Nama pengurus', '<select id="mNama" name="nama" disabled><option value="">Memuat…</option></select>') + '</div>' +
+      bid('mPin', 'PIN (4–6 angka)', '<input id="mPin" name="pin" type="password" inputmode="numeric" maxlength="6" autocomplete="current-password">') +
       '<p id="galatMasuk" role="alert" style="color:var(--bahaya);font-weight:700;margin:0 0 12px"></p>' +
       '<button class="btn" type="submit">' + ik('kunci') + 'Masuk panel</button></form>' +
-      '<div class="baris-aksi" style="margin-top:16px"><a class="btn btn-garis btn-kecil" href="#/lupa-pin">Lupa PIN</a></div>' +
+      '<div class="baris-aksi" style="margin-top:16px"><a class="btn btn-garis btn-kecil" href="#/lupa-pin?slug=' + encodeURIComponent(slug) + '">Lupa PIN</a></div>' +
+      '<div class="baris-aksi" style="margin-top:12px"><a class="btn btn-garis" href="#/daftar-wilayah">' + ik('tambah') + 'Daftarkan Wilayah</a></div>' +
       '<p style="color:var(--redup);font-size:13px;margin:14px 0 0">Wilayah belum terdaftar? <a href="#/daftar-wilayah">Daftarkan wilayah RT/RW</a>.</p>');
   };
   HALPUB.masukPasca = function () {
-    var f = $('#fMasuk'), galat = $('#galatMasuk'), daftarSuper = [];
-    /* Tab peran: default Pengurus. */
-    var tabPengurus = $('#tabMasukPengurus'), tabSuper = $('#tabMasukSuper');
-    var pilihTab = function (superAktif) {
-      tabPengurus.setAttribute('aria-selected', superAktif ? 'false' : 'true');
-      tabSuper.setAttribute('aria-selected', superAktif ? 'true' : 'false');
-      $('#panelPengurus').hidden = superAktif;
-      $('#panelSuper').hidden = !superAktif;
-      galat.textContent = '';
+    var f = $('#fMasuk'); if (!f) return; /* tanpa slug = petunjuk, tidak ada form */
+    var galat = $('#galatMasuk');
+    var slugAwal = slugAuthDariUrl();
+    /* Dropdown KESATUAN slug URL (penajaman Masdan 5 Des 2026 08:53):
+       select hanya berisi RW/RT kesatuan slug itu (isiSelectKesatuan),
+       pilihan awal wilayah slug; slug diterjemahkan lewat RPC
+       wilayah_dari_slug, fallback daftar wilayah aktif yang termuat. */
+    var kunciWilayah = function (w) {
+      var sel = $('#mWilayah');
+      if (!w) {
+        sel.innerHTML = '<option value="">Wilayah tidak ditemukan</option>';
+        galat.textContent = 'Wilayah tidak ditemukan. Periksa alamat slug wilayah Anda, atau masuk lewat halaman publik wilayah Anda.';
+        return;
+      }
+      isiSelectKesatuan(sel, w);
+      /* Picu 'change' supaya daftar nama wilayah terpilih langsung dimuat. */
+      sel.dispatchEvent(new Event('change'));
     };
-    tabPengurus.addEventListener('click', function () { pilihTab(false); });
-    tabSuper.addEventListener('click', function () { pilihTab(true); });
-    /* Link kesatuan (PRD UI 1 langkah 3): slug di URL memilih wilayah
-       lebih dulu. Pola yang didukung: #/masuk?rw=<slug> (contoh PRD),
-       #/masuk?slug=<slug>, dan #/masuk/<slug> (pola segmen yang sama
-       dengan #/rw/<id>). Slug diterjemahkan lewat RPC wilayah_dari_slug;
-       bila RPC itu belum ada di server live (migrasi v6 belum
-       diterapkan), dipakai daftar wilayah aktif yang sudah dimuat —
-       halaman masuk tidak crash dan wilayah tetap terpilih. */
-    var slugAwal = (function () {
-      var h = location.hash || '';
-      var m = h.match(/[?&](?:rw|slug)=([^&]+)/);
-      if (m) { try { return decodeURIComponent(m[1]); } catch (x) { return m[1]; } }
-      var seg = h.replace(/^#\/?/, '').split('?')[0].split('/');
-      if (seg[0] === 'masuk' && seg[1]) { try { return decodeURIComponent(seg[1]); } catch (x) { return seg[1]; } }
-      return '';
-    })();
     muatWilayah().then(function () {
-      var idDariDaftar = function () {
-        if (!slugAwal) return '';
-        var w = (daftarWilayah || []).filter(function (x) { return x.slug === slugAwal || x.id === slugAwal; })[0];
-        return w ? w.id : '';
+      var dariDaftar = function () {
+        return (daftarWilayah || []).filter(function (x) { return x.slug === slugAwal || x.id === slugAwal; })[0] || null;
       };
-      var terapkanWilayah = function (id) {
-        aturHtml('mWilayah', opsiWilayah(id || ''));
-        pasangPencarianSelect($('#mWilayah'));
-        catatOpsiPenuh($('#mWilayah'));
-        if (!id) return;
-        var sel = $('#mWilayah');
-        sel.value = id;
-        if (sel.value !== id) { var cad = idDariDaftar(); if (cad) sel.value = cad; }
-        /* Picu 'change' supaya daftar nama wilayah itu langsung dimuat. */
-        if (sel.value) sel.dispatchEvent(new Event('change'));
-      };
-      if (!slugAwal) { terapkanWilayah(''); return; }
       sbRpc('wilayah_dari_slug', { p_slug: slugAwal }).then(function (rows) {
-        terapkanWilayah((rows && rows[0] && rows[0].id) || idDariDaftar());
-      }).catch(function () { terapkanWilayah(idDariDaftar()); });
-    })
-      .catch(function () {
-        aturHtml('mWilayah', '<option value="">Tidak bisa memuat wilayah</option>');
-        catatOpsiPenuh($('#mWilayah'));
-        if (galat) galat.textContent = 'Tidak bisa terhubung ke server. Periksa internet lalu muat ulang halaman.';
-      });
-    sbRpc('daftar_superadmin_aktif', {}).then(function (rows) {
-      daftarSuper = rows || [];
-      aturHtml('mNamaSuper', daftarSuper.length ? '<option value="">— Pilih nama —</option>' + daftarSuper.map(function (p) {
-        return '<option value="' + e(p.nama) + '">' + e(p.nama) + ' — ' + e(p.jabatan) + '</option>';
-      }).join('') : '<option value="">Belum ada Superadmin aktif</option>');
-    }).catch(function () { aturHtml('mNamaSuper', '<option value="">Gagal memuat daftar nama</option>'); });
+        var w = (rows || [])[0] || dariDaftar();
+        if (w && daftarWilayah && !cariWilayah(w.id)) {
+          if (w.nama_lingkungan == null) w.nama_lingkungan = '';
+          if (w.deskripsi == null) w.deskripsi = '';
+          if (w.gambar_url == null) w.gambar_url = '';
+          daftarWilayah.push(w);
+        }
+        kunciWilayah(w);
+      }).catch(function () { kunciWilayah(dariDaftar()); });
+    }).catch(function () {
+      aturHtml('mWilayah', '<option value="">Tidak bisa memuat wilayah</option>');
+      galat.textContent = 'Tidak bisa terhubung ke server. Periksa internet lalu muat ulang halaman.';
+    });
     $('#mWilayah').addEventListener('change', function () {
       var w = this.value, sel = $('#mNama');
+      var ket = $('#mWilayahKet'); if (ket) ket.textContent = w ? labelWilayah(cariWilayah(w)) : '';
       sel.innerHTML = '<option value="">Memuat…</option>'; sel.disabled = true;
       if (!w) { sel.innerHTML = '<option value="">Pilih wilayah dulu</option>'; return; }
       sbRpc('daftar_pengurus_aktif', { p_wilayah_id: w }).then(function (rows) {
@@ -3782,44 +3855,50 @@
         sel.disabled = !rows.length;
       }).catch(function () { sel.innerHTML = '<option value="">Gagal memuat daftar nama</option>'; });
     });
-    var tanganiMasuk = function (rows, inputPin) {
-      var p = (rows || [])[0];
-      if (!p) { galat.textContent = 'PIN salah, coba lagi.'; inputPin.value = ''; inputPin.focus(); return; }
-      terbuka = true;
-      try { sessionStorage.setItem('website-rt-buka', '1'); } catch (x) {}
-      /* verifikasi_pin mengembalikan token sesi (64 hex, 8 jam) — simpan
-         di sessionStorage bersama data sesi, JANGAN di localStorage. */
-      tokenTervalidasiUntuk = p.token || '';
-      simpanSesi({ id: p.id, nama: p.nama, jabatan: p.jabatan, peran: p.peran, wilayah_id: p.wilayah_id, pin_sementara: !!p.pin_sementara, token: p.token || '' });
-      catatLog('masuk', 'Masuk panel');
-      toast('Selamat datang, ' + p.nama);
-      location.hash = '#/panel/ringkas';
-      /* Fase 2: login segar langsung memuat potret server supaya edit
-         panel tersimpan ke server dan tidak hilang tertimpa saat
-         halaman dimuat ulang. Potret kosong tidak menimpa lokal
-         (penjaga di muatPotretServer). */
-      muatPotretServer().then(function (ok) { if (ok) render(); });
-    };
     f.addEventListener('submit', function (ev) {
       ev.preventDefault();
       galat.textContent = '';
-      if (tabSuper.getAttribute('aria-selected') === 'true') {
-        var namaS = $('#mNamaSuper').value, pinS = $('#mPinSuper').value;
-        if (!namaS) { galat.textContent = 'Pilih nama Anda.'; return; }
-        if (!/^\d{4,6}$/.test(pinS)) { galat.textContent = 'PIN harus 4–6 angka.'; $('#mPinSuper').focus(); return; }
-        var baris = daftarSuper.filter(function (x) { return x.nama === namaS; })[0];
-        if (!baris) { galat.textContent = 'Nama tidak ditemukan.'; return; }
-        sbRpc('verifikasi_pin', { p_nama: namaS, p_pin: pinS, p_wilayah_id: baris.wilayah_id })
-          .then(function (rows) { tanganiMasuk(rows, $('#mPinSuper')); })
-          .catch(function () { galat.textContent = 'Tidak bisa terhubung ke server. Coba lagi.'; });
-        return;
-      }
       var w = f.wilayah.value, nama = f.nama.value, pin = f.pin.value;
-      if (!w) { galat.textContent = 'Pilih wilayah dulu.'; return; }
+      if (!w) { galat.textContent = 'Wilayah tidak ditemukan. Masuk lewat halaman publik wilayah Anda.'; return; }
       if (!nama) { galat.textContent = 'Pilih nama Anda.'; return; }
       if (!/^\d{4,6}$/.test(pin)) { galat.textContent = 'PIN harus 4–6 angka.'; $('#mPin').focus(); return; }
       sbRpc('verifikasi_pin', { p_nama: nama, p_pin: pin, p_wilayah_id: w })
-        .then(function (rows) { tanganiMasuk(rows, $('#mPin')); })
+        .then(function (rows) { tanganiMasukSukses(rows, $('#mPin'), galat); })
+        .catch(function () { galat.textContent = 'Tidak bisa terhubung ke server. Coba lagi.'; });
+    });
+  };
+
+  /* --- Masuk Superadmin (PRD v13): pintu terpisah hanya untuk Masdan.
+     Isinya hanya form Superadmin: nama dari daftar_superadmin_aktif +
+     PIN, verifikasi_pin memakai wilayah_id baris Super terpilih
+     (sama persis tab Superadmin lama). Tanpa dropdown wilayah, tanpa tab. --- */
+  HALPUB['masuk-superadmin'] = function () {
+    return kartuAuth('Masuk Superadmin', 'Halaman khusus Superadmin.',
+      '<form id="fMasukSuper"><div class="form-grid">' +
+      bid('mNamaSuper', 'Nama Superadmin', '<select id="mNamaSuper" name="namaSuper"><option value="">Memuat…</option></select>') +
+      bid('mPinSuper', 'PIN (4–6 angka)', '<input id="mPinSuper" name="pinSuper" type="password" inputmode="numeric" maxlength="6" autocomplete="current-password">') + '</div>' +
+      '<p id="galatMasukSuper" role="alert" style="color:var(--bahaya);font-weight:700;margin:0 0 12px"></p>' +
+      '<button class="btn" type="submit">' + ik('kunci') + 'Masuk panel</button></form>' +
+      '<div class="baris-aksi" style="margin-top:16px"><a class="btn btn-garis btn-kecil" href="#/lupa-pin?super=1">Lupa PIN</a></div>');
+  };
+  HALPUB['masuk-superadminPasca'] = function () {
+    var f = $('#fMasukSuper'), galat = $('#galatMasukSuper'), daftarSuper = [];
+    sbRpc('daftar_superadmin_aktif', {}).then(function (rows) {
+      daftarSuper = rows || [];
+      aturHtml('mNamaSuper', daftarSuper.length ? '<option value="">— Pilih nama —</option>' + daftarSuper.map(function (p) {
+        return '<option value="' + e(p.nama) + '">' + e(p.nama) + ' — ' + e(p.jabatan) + '</option>';
+      }).join('') : '<option value="">Belum ada Superadmin aktif</option>');
+    }).catch(function () { aturHtml('mNamaSuper', '<option value="">Gagal memuat daftar nama</option>'); });
+    f.addEventListener('submit', function (ev) {
+      ev.preventDefault();
+      galat.textContent = '';
+      var namaS = $('#mNamaSuper').value, pinS = $('#mPinSuper').value;
+      if (!namaS) { galat.textContent = 'Pilih nama Anda.'; return; }
+      if (!/^\d{4,6}$/.test(pinS)) { galat.textContent = 'PIN harus 4–6 angka.'; $('#mPinSuper').focus(); return; }
+      var baris = daftarSuper.filter(function (x) { return x.nama === namaS; })[0];
+      if (!baris) { galat.textContent = 'Nama tidak ditemukan.'; return; }
+      sbRpc('verifikasi_pin', { p_nama: namaS, p_pin: pinS, p_wilayah_id: baris.wilayah_id })
+        .then(function (rows) { tanganiMasukSukses(rows, $('#mPinSuper'), galat); })
         .catch(function () { galat.textContent = 'Tidak bisa terhubung ke server. Coba lagi.'; });
     });
   };
@@ -4054,47 +4133,114 @@
     });
   };
 
-  /* --- Lupa PIN: WA ke Pak RT (format siap kirim, gratis) + pakai kode
-     pemulihan lewat RPC wilayah (nama + wilayah_id, bukan nama saja). --- */
+  /* --- Lupa PIN (PRD v13): 3 jalur, semua tanpa wilayah di luar kesatuan.
+     (1) Slug di URL: dropdown hanya RW/RT kesatuan slug itu; WA ke Pak RT
+     + kode pemulihan lewat pakai_kode_pemulihan_wilayah (nama +
+     wilayah_id). (2) ?super=1 dari halaman masuk Superadmin: hanya nama
+     Superadmin + kode pemulihan, wilayah_id dari baris Super terpilih,
+     tanpa dropdown wilayah dan tanpa WA reset. (3) Tanpa slug dan bukan
+     super: petunjuk masuk lewat halaman wilayah sendiri. --- */
+  function superDariUrl() { return /[?&]super=1(?:&|$)/.test(location.hash || ''); }
   HALPUB['lupa-pin'] = function () {
-    return kartuAuth('Lupa PIN', 'Minta reset lewat WhatsApp, atau pakai kode pemulihan Anda.',
-      '<div class="form-grid">' +
-      bid('lWilayah', 'Wilayah', '<select id="lWilayah"><option value="">Memuat wilayah…</option></select>') +
-      bid('lNama', 'Nama pengurus', '<select id="lNama" disabled><option value="">Pilih wilayah dulu</option></select>') + '</div>' +
-      '<div id="lupaWa"></div>' +
-      '<hr style="border:none;border-top:1px solid var(--garis);margin:18px 0">' +
-      '<h2 style="font-size:16px;margin:0 0 12px">Pakai kode pemulihan</h2>' +
-      '<form id="fPulih"><div class="form-grid">' +
+    var slug = slugAuthDariUrl();
+    var formKode = '<form id="fPulih"><div class="form-grid">' +
       bid('lKode', 'Kode pemulihan', '<input id="lKode" name="kode" autocomplete="off" style="text-transform:uppercase">') +
       bid('lPin', 'PIN baru (4–6 angka)', '<input id="lPin" name="pin" type="password" inputmode="numeric" maxlength="6" autocomplete="new-password">') +
       bid('lPin2', 'Ketik ulang PIN baru', '<input id="lPin2" name="pin2" type="password" inputmode="numeric" maxlength="6" autocomplete="new-password">') + '</div>' +
       '<p id="galatPulih" role="alert" style="color:var(--bahaya);font-weight:700;margin:0 0 12px"></p>' +
-      '<button class="btn" type="submit">Buat PIN baru</button></form>' +
+      '<button class="btn" type="submit">Buat PIN baru</button></form>';
+    if (superDariUrl()) return kartuAuth('Lupa PIN Superadmin', 'Superadmin memulihkan PIN dengan kode pemulihan.',
+      '<div class="form-grid">' +
+      bid('lNama', 'Nama Superadmin', '<select id="lNama" disabled><option value="">Memuat…</option></select>') + '</div>' +
+      '<p style="color:var(--redup)">Superadmin tidak bisa minta reset ke siapa pun. Pakai kode pemulihan di bawah ini. Bila kode hilang, hubungi Budi untuk dibuatkan kode baru lewat dashboard.</p>' +
+      '<hr style="border:none;border-top:1px solid var(--garis);margin:18px 0">' +
+      '<h2 style="font-size:16px;margin:0 0 12px">Pakai kode pemulihan</h2>' + formKode +
+      '<p style="color:var(--redup);font-size:13px;margin:14px 0 0">Kode pemulihan hanya tampil sekali saat dibuat.</p>');
+    if (!slug) return htmlPetunjukMasuk('Lupa PIN', 'Pengurus memulihkan PIN lewat halaman wilayahnya sendiri.', 'Buka halaman publik wilayah Anda (alamat slug wilayah Anda), klik tombol <b>Pengurus</b>, lalu klik <b>Lupa PIN</b>. Anda akan masuk ke halaman ini dengan wilayah Anda sudah terpilih.');
+    return kartuAuth('Lupa PIN', 'Minta reset lewat WhatsApp, atau pakai kode pemulihan Anda.',
+      '<div class="form-grid">' +
+      bid('lWilayah', 'Wilayah', '<select id="lWilayah" disabled><option value="">Memuat wilayah…</option></select><small id="lWilayahKet"></small>') +
+      bid('lNama', 'Nama pengurus', '<select id="lNama" disabled><option value="">Memuat…</option></select>') + '</div>' +
+      '<div id="lupaWa"></div>' +
+      '<hr style="border:none;border-top:1px solid var(--garis);margin:18px 0">' +
+      '<h2 style="font-size:16px;margin:0 0 12px">Pakai kode pemulihan</h2>' + formKode +
       '<p style="color:var(--redup);font-size:13px;margin:14px 0 0">Kode pemulihan hanya tampil sekali saat dibuat. Bila kode sudah dipakai, minta reset lewat WhatsApp di atas.</p>');
   };
   HALPUB['lupa-pinPasca'] = function () {
+    var fPulih = $('#fPulih'); if (!fPulih) return; /* tanpa slug/super = petunjuk, tidak ada form */
     var galat = $('#galatPulih'), daftarNama = [], waSuperadmin = '';
-    /* Nomor WA Superadmin diambil sekali saat halaman dimuat (RPC
-       wa_superadmin, publik by design) — dipakai Tier 2 di gambarWa. */
-    sbRpc('wa_superadmin', {}).then(function (wa) { waSuperadmin = wa || ''; gambarWa(); }).catch(function () {});
-    /* Cache daftar wilayah satu sesi SPA bisa basi bila ketua_wa diubah
-       dari luar sesi ini — segarkan dulu sebelum tampilkan nomor/form. */
-    segarkanWilayah();
-    muatWilayah().then(function () {
-      aturHtml('lWilayah', opsiWilayah(''));
-      pasangPencarianSelect($('#lWilayah'));
-      catatOpsiPenuh($('#lWilayah'));
-    })
-      .catch(function () {
+    var slugAwal = slugAuthDariUrl();
+    var superMode = superDariUrl();
+    if (superMode) {
+      /* Jalur Super: nama dari daftar_superadmin_aktif; wilayah_id untuk
+         RPC diambil dari baris Super terpilih. Tanpa WA reset. */
+      sbRpc('daftar_superadmin_aktif', {}).then(function (rows) {
+        daftarNama = rows || [];
+        var sel = $('#lNama');
+        sel.innerHTML = daftarNama.length ? '<option value="">— Pilih nama —</option>' + daftarNama.map(function (p) {
+          return '<option value="' + e(p.nama) + '">' + e(p.nama) + ' — ' + e(p.jabatan) + '</option>';
+        }).join('') : '<option value="">Belum ada Superadmin aktif</option>';
+        sel.disabled = !daftarNama.length;
+      }).catch(function () { var sel = $('#lNama'); if (sel) sel.innerHTML = '<option value="">Gagal memuat daftar nama</option>'; });
+    } else {
+      /* Nomor WA Superadmin diambil sekali saat halaman dimuat (RPC
+         wa_superadmin, publik by design) — dipakai Tier 2 di gambarWa. */
+      sbRpc('wa_superadmin', {}).then(function (wa) { waSuperadmin = wa || ''; gambarWa(); }).catch(function () {});
+      /* Cache daftar wilayah satu sesi SPA bisa basi bila ketua_wa diubah
+         dari luar sesi ini — segarkan dulu sebelum tampilkan nomor/form. */
+      segarkanWilayah();
+      /* Dropdown KESATUAN slug URL (penajaman Masdan 5 Des 2026 08:53),
+         pola sama halaman masuk: select hanya RW/RT kesatuan slug itu,
+         pilihan awal wilayah slug, tanpa wilayah di luar kesatuan. */
+      var kunciWilayah = function (w) {
+        var sel = $('#lWilayah');
+        if (!w) {
+          sel.innerHTML = '<option value="">Wilayah tidak ditemukan</option>';
+          galat.textContent = 'Wilayah tidak ditemukan. Periksa alamat slug wilayah Anda, atau buka Lupa PIN lewat halaman publik wilayah Anda.';
+          return;
+        }
+        isiSelectKesatuan(sel, w);
+        sel.dispatchEvent(new Event('change'));
+      };
+      muatWilayah().then(function () {
+        var dariDaftar = function () {
+          return (daftarWilayah || []).filter(function (x) { return x.slug === slugAwal || x.id === slugAwal; })[0] || null;
+        };
+        sbRpc('wilayah_dari_slug', { p_slug: slugAwal }).then(function (rows) {
+          var w = (rows || [])[0] || dariDaftar();
+          if (w && daftarWilayah && !cariWilayah(w.id)) {
+            if (w.nama_lingkungan == null) w.nama_lingkungan = '';
+            if (w.deskripsi == null) w.deskripsi = '';
+            if (w.gambar_url == null) w.gambar_url = '';
+            daftarWilayah.push(w);
+          }
+          kunciWilayah(w);
+        }).catch(function () { kunciWilayah(dariDaftar()); });
+      }).catch(function () {
         aturHtml('lWilayah', '<option value="">Tidak bisa memuat wilayah</option>');
-        catatOpsiPenuh($('#lWilayah'));
       });
+      $('#lWilayah').addEventListener('change', function () {
+        var w = this.value, sel = $('#lNama');
+        var ket = $('#lWilayahKet'); if (ket) ket.textContent = w ? labelWilayah(cariWilayah(w)) : '';
+        sel.innerHTML = '<option value="">Memuat…</option>'; sel.disabled = true; daftarNama = []; gambarWa();
+        if (!w) { sel.innerHTML = '<option value="">Pilih wilayah dulu</option>'; return; }
+        sbRpc('daftar_pengurus_aktif', { p_wilayah_id: w }).then(function (rows) {
+          daftarNama = rows || [];
+          sel.innerHTML = daftarNama.length ? '<option value="">— Pilih nama —</option>' + daftarNama.map(function (p) {
+            return '<option value="' + e(p.nama) + '">' + e(p.nama) + ' — ' + e(p.jabatan) + '</option>';
+          }).join('') : '<option value="">Belum ada pengurus aktif di wilayah ini</option>';
+          sel.disabled = !daftarNama.length;
+        }).catch(function () { sel.innerHTML = '<option value="">Gagal memuat daftar nama</option>'; });
+      });
+      $('#lNama').addEventListener('change', gambarWa);
+    }
     /* WA reset per tier (v5): Tier 3 pengurus -> WA Ketua wilayah;
        Tier 2 admin_rt/admin_rw -> WA Superadmin (RPC wa_superadmin);
        Tier 1 superadmin -> TANPA WA, hanya kode pemulihan. */
     function gambarWa() {
-      var w = cariWilayah($('#lWilayah').value), nama = $('#lNama').value, wadah = $('#lupaWa');
-      if (!wadah) return;
+      var elW = $('#lWilayah'), wadah = $('#lupaWa');
+      if (!elW || !wadah) return;
+      var w = cariWilayah(elW.value), nama = $('#lNama').value;
       if (!w || !nama) { wadah.innerHTML = ''; return; }
       var p = daftarNama.filter(function (x) { return x.nama === nama; })[0] || { jabatan: 'Pengurus', peran: 'pengurus' };
       if (p.peran === 'superadmin') {
@@ -4122,26 +4268,20 @@
         '<p style="background:var(--permukaan-2);border:1px solid var(--garis);border-radius:12px;padding:12px;margin:0 0 12px">“' + e(teks) + '”</p>' +
         '<a class="btn btn-wa" target="_blank" rel="noopener" href="' + waLink(w.ketua_wa, teks) + '">' + ik('wa') + 'Buka WhatsApp ke Pak RT</a>';
     }
-    $('#lWilayah').addEventListener('change', function () {
-      var w = this.value, sel = $('#lNama');
-      sel.innerHTML = '<option value="">Memuat…</option>'; sel.disabled = true; daftarNama = []; gambarWa();
-      if (!w) { sel.innerHTML = '<option value="">Pilih wilayah dulu</option>'; return; }
-      sbRpc('daftar_pengurus_aktif', { p_wilayah_id: w }).then(function (rows) {
-        daftarNama = rows || [];
-        sel.innerHTML = daftarNama.length ? '<option value="">— Pilih nama —</option>' + daftarNama.map(function (p) {
-          return '<option value="' + e(p.nama) + '">' + e(p.nama) + ' — ' + e(p.jabatan) + '</option>';
-        }).join('') : '<option value="">Belum ada pengurus aktif di wilayah ini</option>';
-        sel.disabled = !daftarNama.length;
-      }).catch(function () { sel.innerHTML = '<option value="">Gagal memuat daftar nama</option>'; });
-    });
-    $('#lNama').addEventListener('change', gambarWa);
-    $('#fPulih').addEventListener('submit', function (ev) {
+    fPulih.addEventListener('submit', function (ev) {
       ev.preventDefault();
       galat.textContent = '';
-      var w = $('#lWilayah').value, nama = $('#lNama').value,
+      var nama = $('#lNama').value,
         kode = $('#lKode').value.trim().toUpperCase(), pin = $('#lPin').value, pin2 = $('#lPin2').value;
-      if (!w) { galat.textContent = 'Pilih wilayah dulu.'; return; }
+      var w = '';
+      if (superMode) {
+        var baris = daftarNama.filter(function (x) { return x.nama === nama; })[0];
+        w = baris ? baris.wilayah_id : '';
+      } else {
+        w = $('#lWilayah').value;
+      }
       if (!nama) { galat.textContent = 'Pilih nama Anda.'; return; }
+      if (!w) { galat.textContent = superMode ? 'Nama tidak ditemukan.' : 'Wilayah tidak ditemukan. Buka Lupa PIN lewat halaman publik wilayah Anda.'; return; }
       if (!kode) { galat.textContent = 'Kode pemulihan wajib diisi.'; $('#lKode').focus(); return; }
       if (!/^\d{4,6}$/.test(pin)) { galat.textContent = 'PIN baru harus 4–6 angka.'; $('#lPin').focus(); return; }
       if (pin !== pin2) { galat.textContent = 'PIN baru dan ketik ulang tidak sama.'; $('#lPin2').focus(); return; }
@@ -4150,7 +4290,8 @@
         catatLog('pakai_kode_pemulihan', 'PIN dipulihkan dengan kode pemulihan: ' + nama);
         ev.target.style.display = 'none';
         galat.textContent = '';
-        $('#fPulih').insertAdjacentHTML('afterend', '<p style="margin:0"><span class="lencana">PIN baru berhasil dibuat</span></p><p style="margin:12px 0">Silakan masuk dengan PIN baru Anda.</p><a class="btn" href="#/masuk">Masuk panel</a>');
+        var tujuan = superMode ? '#/masuk-superadmin' : '#/masuk?slug=' + encodeURIComponent(slugAwal);
+        $('#fPulih').insertAdjacentHTML('afterend', '<p style="margin:0"><span class="lencana">PIN baru berhasil dibuat</span></p><p style="margin:12px 0">Silakan masuk dengan PIN baru Anda.</p><a class="btn" href="' + tujuan + '">Masuk panel</a>');
       }).catch(function () { galat.textContent = 'Tidak bisa terhubung ke server. Coba lagi.'; });
     });
   };
@@ -4345,7 +4486,7 @@
         } else {
           aturHtml('kodeAkun', '<p><span class="lencana bahaya">Kode sudah dipakai</span></p>' +
             '<p style="color:var(--redup)">Kode sudah dipakai, minta reset ke Pak RT.</p>' +
-            '<a class="btn btn-garis" href="#/lupa-pin">Lupa PIN</a>');
+            '<a class="btn btn-garis" href="' + (s.peran === 'superadmin' ? '#/lupa-pin?super=1' : '#/lupa-pin?slug=' + encodeURIComponent(w ? (w.slug || w.id) : s.wilayah_id)) + '">Lupa PIN</a>');
         }
       }).catch(function () { aturHtml('profilAkun', '<p>Tidak bisa memuat profil — periksa internet.</p>'); });
     $('#fGantiPin').addEventListener('submit', function (ev) {
@@ -5653,7 +5794,8 @@
   });
   $('#btnPanel').addEventListener('click', function () {
     if (document.body.classList.contains('panel')) { keluarSesi(); location.hash = '#/'; toast('Anda keluar dari panel'); }
-    else if (DEMO || sesi()) location.hash = '#/panel/ringkas'; else pergi('#/masuk');
+    else if (DEMO || sesi()) location.hash = '#/panel/ringkas';
+    else { var slugPanel = slugHalamanSekarang(); pergi(slugPanel ? '#/masuk?slug=' + encodeURIComponent(slugPanel) : '#/masuk'); }
   });
   window.addEventListener('hashchange', function () { if (modalEl.open) tutupModal(); render(); });
   $('.bawah-publik a[href="#/"]').addEventListener('click', function (ev) { if (location.hash === '#/' || !location.hash) { ev.preventDefault(); window.scrollTo({ top: 0, behavior: 'smooth' }); } else if (location.hash === '#pengumuman' || location.hash === '#agenda' || location.hash === '#kontak') { window.addEventListener('hashchange', function s() { window.removeEventListener('hashchange', s); window.scrollTo({ top: 0, behavior: 'smooth' }); }); } });
