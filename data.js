@@ -50,7 +50,7 @@ window.buatDataContoh = function () {
   ];
   var kerja = ['Karyawan Swasta', 'Wiraswasta', 'PNS', 'Guru', 'Pedagang', 'Ojek Online', 'Buruh Harian'];
   var tempat = ['Bandung', 'Jakarta', 'Garut', 'Cimahi', 'Sumedang', 'Tasikmalaya', 'Bogor'];
-  function nik(jk, th) { var hari = 1 + Math.floor(acak() * 27); if (jk === 'P') hari += 40; return '3273' + '05' + '02' + String(hari).padStart(2, '0') + String(1 + Math.floor(acak() * 12)).padStart(2, '0') + String(th % 100).padStart(2, '0') + String(1 + Math.floor(acak() * 900)).padStart(4, '0'); }
+  function nik(jk, th) { var hari = 1 + Math.floor(acak() * 27); if (jk === 'P') hari += 40; return '3273' + '05' + String(hari).padStart(2, '0') + String(1 + Math.floor(acak() * 12)).padStart(2, '0') + String(th % 100).padStart(2, '0') + String(1 + Math.floor(acak() * 900)).padStart(4, '0'); }
 
   var kk = keluarga.map(function (k, i) {
     var thKepala = 1968 + Math.floor(acak() * 22);

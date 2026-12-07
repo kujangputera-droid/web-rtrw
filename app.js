@@ -1769,23 +1769,27 @@
     var mundur = '';
     if (dekat) { var sel = Math.round((new Date(dekat.tgl + 'T00:00') - new Date(hariIni() + 'T00:00')) / 864e5); mundur = '<div class="hitung-mundur"><span class="titik"></span><b>' + (sel === 0 ? 'Hari ini' : sel === 1 ? 'Besok' : sel + ' hari lagi') + '</b>' + e(dekat.judul) + '</div>'; }
     var sek = D.pengurus.filter(function (p) { return /sekretaris/i.test(p.jabatan) && p.wa; })[0] || D.pengurus.filter(function (p) { return p.wa; })[0];
+    /* v45: slug halaman sekarang dibawa ke #/usaha supaya alamat tetap
+       terkunci slug; tombol gulir (g) tidak pakai href hash supaya slug
+       tidak hilang sesudah klik — kliknya ditangani data-gulir. */
+    var slugHal = slugHalamanSekarang();
     var langkah = [
-      { w: 'hijau', ik: 'info', j: 'Baca kabar terbaru', d: peng.length + ' pengumuman di papan warga', a: '#pengumuman', t: 'Buka papan' },
-      { w: 'kuning', ik: 'kalender', j: 'Ikut kegiatan', d: ag.length ? ag.length + ' agenda menunggu kehadiran Anda' : 'Belum ada agenda baru', a: '#agenda', t: 'Lihat agenda' },
-      { w: 'ungu', ik: 'surat', j: 'Urus surat pengantar', d: 'Kirim nama & keperluan ke Sekretaris', a: sek ? waLink(sek.wa, 'Assalamualaikum ' + sek.jabatan + ' ' + namaRT() + ', saya ingin minta surat pengantar untuk keperluan: ') : '#kontak', t: 'Minta via WA', luar: !!sek },
-      { w: 'oranye', ik: 'iuran', j: 'Bayar iuran bulanan', d: rp(nominalBerlaku(bulanKey())) + ' per KK tiap bulan, tunai atau transfer', a: '#kontak', t: 'Hubungi Bendahara' },
-      { w: 'hijau', ik: 'dompet', j: 'Lihat usaha warga', d: (D.usaha || []).filter(function (u) { return u.aktif; }).length + ' usaha warga di lingkungan ini', a: '#/usaha', t: 'Buka direktori' }
+      { w: 'hijau', ik: 'info', j: 'Baca kabar terbaru', d: peng.length + ' pengumuman di papan warga', g: 'pengumuman', t: 'Buka papan' },
+      { w: 'kuning', ik: 'kalender', j: 'Ikut kegiatan', d: ag.length ? ag.length + ' agenda menunggu kehadiran Anda' : 'Belum ada agenda baru', g: 'agenda', t: 'Lihat agenda' },
+      { w: 'ungu', ik: 'surat', j: 'Urus surat pengantar', d: 'Kirim nama & keperluan ke Sekretaris', a: sek ? waLink(sek.wa, 'Assalamualaikum ' + sek.jabatan + ' ' + namaRT() + ', saya ingin minta surat pengantar untuk keperluan: ') : '', g: sek ? '' : 'kontak', t: 'Minta via WA', luar: !!sek },
+      { w: 'oranye', ik: 'iuran', j: 'Bayar iuran bulanan', d: rp(nominalBerlaku(bulanKey())) + ' per KK tiap bulan, tunai atau transfer', g: 'kontak', t: 'Hubungi Bendahara' },
+      { w: 'hijau', ik: 'dompet', j: 'Lihat usaha warga', d: (D.usaha || []).filter(function (u) { return u.aktif; }).length + ' usaha warga di lingkungan ini', a: slugHal ? '#/usaha?slug=' + encodeURIComponent(slugHal) : '#/usaha', t: 'Buka direktori' }
     ];
     return '<section class="pahlawan">' +
       '<div class="pahlawan-teks"><small id="heroLabel">' + e(kartu.labelKecil) + '</small>' +
       '<h1>Lingkungan yang guyub dimulai dari <em>satu sapaan.</em></h1>' +
       '<p id="heroDeskripsi">' + (kartu.deskripsiDariServer ? e(kartu.deskripsi) : 'Pengumuman, jadwal kegiatan, dan kontak pengurus <span data-tema-nama>' + e(namaUsaha()) + '</span>, semuanya di satu papan.') + '</p>' + mundur +
-      '<div class="baris-aksi"><a class="btn" href="#pengumuman">' + ik('info') + 'Lihat pengumuman</a><a class="btn btn-garis" href="#kontak">' + ik('wa') + 'Kontak pengurus</a></div></div>' +
+      '<div class="baris-aksi"><a class="btn" data-gulir="pengumuman" tabindex="0" role="button">' + ik('info') + 'Lihat pengumuman</a><a class="btn btn-garis" data-gulir="kontak" tabindex="0" role="button">' + ik('wa') + 'Kontak pengurus</a></div></div>' +
       '<div class="pahlawan-gambar"><div class="pahlawan-perumahan"><span class="sr" id="heroNamaSr">' + e(kartu.nama) + '</span><span class="baris-besar" id="heroNama" aria-hidden="true">' + e(kartu.nama) + '</span></div><div id="heroGambar">' + (kartu.gambarUrl ? '<img class="hero-foto" src="' + e(kartu.gambarUrl) + '" alt="Foto lingkungan ' + e(kartu.nama) + '" onerror="this.outerHTML=window.__ilustrasi">' : ilustrasiKampung()) + '</div></div></section>' +
       '<section class="langkah-wadah" aria-labelledby="judulLangkah"><div class="judul-baris"><h2 id="judulLangkah">Yang bisa Anda lakukan</h2><span class="judul-sub">' + langkah.length + ' hal penting untuk warga</span></div>' +
       '<ol class="langkah-grid stagger">' + langkah.map(function (l, i) {
         return '<li class="langkah p-' + l.w + '"><span class="langkah-no">0' + (i + 1) + '</span><span class="langkah-ikon">' + ik(l.ik) + '</span><h3>' + l.j + '</h3><p>' + l.d + '</p>' +
-          '<a class="langkah-cta" href="' + l.a + '"' + (l.luar ? ' target="_blank" rel="noopener"' : '') + '>' + l.t + ik('kanan') + '</a></li>';
+          '<a class="langkah-cta"' + (l.g ? ' data-gulir="' + l.g + '" tabindex="0" role="button"' : ' href="' + l.a + '"') + (l.luar ? ' target="_blank" rel="noopener"' : '') + '>' + l.t + ik('kanan') + '</a></li>';
       }).join('') + '</ol></section>' +
       '<div id="kartuKesatuan">' + htmlKartuKesatuan() + '</div>' +
       bagianTelpPenting() +
@@ -1826,14 +1830,17 @@
   function halUsaha() {
     var aktif = (D.usaha || []).filter(function (u) { return u.aktif; });
     var chip = [['semua', 'Semua']].concat(JENIS_USAHA.map(function (j) { return [j, j]; }));
-    return '<a class="btn btn-garis" href="#/">' + ik('kiri') + 'Kembali ke beranda</a>' +
+    /* v45: bawa slug ke beranda supaya halaman publik wilayah tidak
+       hilang jadi perkenalan (rute #/ tanpa slug = perkenalan). */
+    var slugUsaha = slugHalamanSekarang();
+    return '<a class="btn btn-garis" href="#/' + (slugUsaha ? '?slug=' + encodeURIComponent(slugUsaha) : '') + '">' + ik('kiri') + 'Kembali ke beranda</a>' +
       kepalaHal('Direktori Usaha Warga', aktif.length + ' usaha warga di lingkungan ini') +
       /* PRD-v11 bab 25C/25G: 3 tombol beda tugas di atas daftar —
          Daftarkan Usaha (formulir publik), Buat Web Usaha (web UMKM,
          URL_WEB_UMKM di data.js), Tambahkan Link Web (formulir link). */
-      '<div class="baris-aksi" style="margin:0 0 16px"><a class="btn" href="#/daftar-usaha">' + ik('tambah') + 'Daftarkan Usaha</a>' +
+      '<div class="baris-aksi" style="margin:0 0 16px"><a class="btn" href="#/daftar-usaha' + (slugUsaha ? '?slug=' + encodeURIComponent(slugUsaha) : '') + '">' + ik('tambah') + 'Daftarkan Usaha</a>' +
       '<a class="btn btn-garis" href="' + e(window.URL_WEB_UMKM || 'https://web-umkm-1o1.pages.dev/') + '" target="_blank" rel="noopener">' + ik('dompet') + 'Buat Web Usaha</a>' +
-      '<a class="btn btn-garis" href="#/tambah-link-usaha">' + ik('bagikan') + 'Tambahkan Link Web</a></div>' +
+      '<a class="btn btn-garis" href="#/tambah-link-usaha' + (slugUsaha ? '?slug=' + encodeURIComponent(slugUsaha) : '') + '">' + ik('bagikan') + 'Tambahkan Link Web</a></div>' +
       '<p style="color:var(--redup);font-size:14px;margin:0 0 16px">Data contoh — usaha asli akan diganti sesudah daftar asli dikirim.</p>' +
       '<div class="alat"><div class="cari">' + ik('cari') + '<label class="sr" for="cariUsaha">Cari usaha</label><input id="cariUsaha" type="search" placeholder="Cari nama usaha, pemilik…" value="' + e(saringUsaha.q) + '"></div></div>' +
       '<div class="chip-grup" role="group" aria-label="Saring jenis usaha" style="margin-bottom:16px">' + chip.map(function (c) { return '<button class="chip" data-filter-jenis="' + e(c[0]) + '" aria-pressed="' + (c[0] === saringUsaha.jenis) + '">' + e(c[1]) + '</button>'; }).join('') + '</div>' +
@@ -3681,7 +3688,14 @@
     });
   }
   function wadahFormUsaha(judul, sub, isiHtml) {
-    return '<div style="max-width:640px;margin:0 auto"><a class="btn btn-garis btn-kecil" href="#/usaha">' + ik('kiri') + 'Kembali ke daftar usaha</a>' +
+    /* v45 susulan: bawa slug wilayah ke daftar usaha, supaya rantai
+       kembali (form -> daftar -> beranda) tidak putus jadi perkenalan.
+       Slug dibaca dari alamat form (?slug=, dibawa tombol masuk form
+       di halUsaha); cadangan dari wilayah publik yang sedang dimuat,
+       sama seperti pengiriman formulir memakai wilayahPublikId(). */
+    var wForm = wilayahPublikSinkron();
+    var slugForm = slugHalamanSekarang() || ((wForm && wForm.slug) || '');
+    return '<div style="max-width:640px;margin:0 auto"><a class="btn btn-garis btn-kecil" href="#/usaha' + (slugForm ? '?slug=' + encodeURIComponent(slugForm) : '') + '">' + ik('kiri') + 'Kembali ke daftar usaha</a>' +
       '<div class="kartu" style="margin-top:16px"><h1 style="font-size:22px;margin-bottom:6px">' + judul + '</h1>' +
       (sub ? '<p style="color:var(--redup);margin:0 0 16px">' + sub + '</p>' : '') + isiHtml + '</div>';
   }
@@ -3754,7 +3768,12 @@
   /* Kartu sempit di tengah, pakai komponen yang sudah ada (.kartu, .form-grid,
      .bidang, .btn, .lencana) — tanpa gaya baru. */
   function kartuAuth(judul, sub, isiHtml) {
-    return '<div style="max-width:560px;margin:0 auto"><a class="btn btn-garis btn-kecil" href="#/">' + ik('kiri') + 'Beranda</a>' +
+    /* v45 susulan: dari halaman masuk/lupa-PIN yang terkunci slug,
+       Beranda kembali ke halaman publik wilayah itu, bukan ke
+       perkenalan. Tanpa slug (Superadmin, daftar wilayah, disclaimer)
+       tetap #/ seperti semula. */
+    var slugAuth = slugHalamanSekarang();
+    return '<div style="max-width:560px;margin:0 auto"><a class="btn btn-garis btn-kecil" href="#/' + (slugAuth ? '?slug=' + encodeURIComponent(slugAuth) : '') + '">' + ik('kiri') + 'Beranda</a>' +
       '<div class="kartu" style="margin-top:16px"><h1 style="font-size:22px;margin-bottom:6px">' + judul + '</h1>' +
       (sub ? '<p style="color:var(--redup);margin:0 0 16px">' + sub + '</p>' : '') + isiHtml + '</div></div>';
   }
@@ -5371,7 +5390,7 @@
       }
       return '<article class="kartu info-kartu"><div style="flex:1;min-width:0"><div class="baris-aksi" style="margin-bottom:4px"><span class="lencana">RT</span></div>' +
         '<h3>RT ' + e(w.nomor) + ' — Kel. ' + e(w.kelurahan) + '</h3><p>Ketua: ' + e(w.ketua_nama || 'Belum diisi') + '</p>' + infoHtml +
-        '<div class="baris-aksi" style="margin-top:12px">' + (lokal ? '<a class="btn btn-garis btn-kecil" href="#/">Buka halaman RT</a>' : '') + '</div></div></article>';
+        '<div class="baris-aksi" style="margin-top:12px">' + (lokal ? '<a class="btn btn-garis btn-kecil" href="#/?slug=' + encodeURIComponent(w.slug) + '">Buka halaman RT</a>' : '') + '</div></div></article>';
     }).join('') + '</div>';
   }
   function halamanRW(rwIdAtauSlug) {
@@ -5796,6 +5815,46 @@
     if (document.body.classList.contains('panel')) { keluarSesi(); location.hash = '#/'; toast('Anda keluar dari panel'); }
     else if (DEMO || sesi()) location.hash = '#/panel/ringkas';
     else { var slugPanel = slugHalamanSekarang(); pergi(slugPanel ? '#/masuk?slug=' + encodeURIComponent(slugPanel) : '#/masuk'); }
+  });
+  /* Gulir publik tanpa ganti hash (v45): tombol data-gulir menggulir
+     ke bagiannya tanpa mengubah alamat, supaya slug wilayah di hash
+     tetap ada dan tombol Pengurus tetap terkunci slug. */
+  function gulirKeBagian(id) { var el = document.getElementById(id); if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' }); }
+  document.addEventListener('click', function (ev) {
+    var t = ev.target && ev.target.closest ? ev.target.closest('[data-gulir]') : null;
+    if (!t) return;
+    ev.preventDefault();
+    gulirKeBagian(t.getAttribute('data-gulir'));
+  });
+  /* Nav bawah publik tanpa ganti hash (v45 susulan): nav bawah ada di
+     index.html dan tidak boleh diubah, jadi kliknya dicegat di sini
+     dengan pola yang sama seperti data-gulir di atas. Pengumuman /
+     Agenda / Kontak menggulir tanpa ganti hash; Beranda kembali ke
+     halaman publik slug bila ada slug, bila tidak ada slug tetap #/. */
+  document.addEventListener('click', function (ev) {
+    if (ev.defaultPrevented) return;
+    var t = ev.target && ev.target.closest ? ev.target.closest('.bawah-publik a') : null;
+    if (!t) return;
+    var href = t.getAttribute('href') || '';
+    if (href === '#pengumuman' || href === '#agenda' || href === '#kontak') {
+      ev.preventDefault();
+      gulirKeBagian(href.slice(1));
+    } else if (href === '#/') {
+      var slugNav = slugHalamanSekarang();
+      if (slugNav) {
+        ev.preventDefault();
+        var tujuan = '#/?slug=' + encodeURIComponent(slugNav);
+        if (location.hash === tujuan) window.scrollTo({ top: 0, behavior: 'smooth' });
+        else location.hash = tujuan;
+      }
+    }
+  });
+  document.addEventListener('keydown', function (ev) {
+    if (ev.key !== 'Enter' && ev.key !== ' ') return;
+    var t = ev.target && ev.target.closest ? ev.target.closest('[data-gulir]') : null;
+    if (!t) return;
+    ev.preventDefault();
+    gulirKeBagian(t.getAttribute('data-gulir'));
   });
   window.addEventListener('hashchange', function () { if (modalEl.open) tutupModal(); render(); });
   $('.bawah-publik a[href="#/"]').addEventListener('click', function (ev) { if (location.hash === '#/' || !location.hash) { ev.preventDefault(); window.scrollTo({ top: 0, behavior: 'smooth' }); } else if (location.hash === '#pengumuman' || location.hash === '#agenda' || location.hash === '#kontak') { window.addEventListener('hashchange', function s() { window.removeEventListener('hashchange', s); window.scrollTo({ top: 0, behavior: 'smooth' }); }); } });
